@@ -1,0 +1,15 @@
+{
+  "name": "chrome-agent-bridge-mcp",
+  "version": "1.0.0",
+  "description": "Local MCP server bridging Antigravity/Gemini to a companion Chrome extension with visual HUD.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "ws": "^8.18.0",
+    "zod": "^3.24.2"
+  }
+}
