@@ -260,7 +260,13 @@ var BridgeHubManager = class {
       try {
         const body = await this.readJsonBody(req);
         const action = String(body.action || "");
-        const allowed = /* @__PURE__ */ new Set(["toggle_pause", "set_theme", "set_dock", "set_visibility"]);
+        const allowed = /* @__PURE__ */ new Set([
+          "toggle_pause",
+          "set_theme",
+          "set_dock",
+          "set_visibility",
+          "reload_extension"
+        ]);
         if (!allowed.has(action)) {
           this.sendJson(res, 400, { ok: false, error: "Unsupported control action" });
           return;
@@ -681,6 +687,16 @@ function registerStatusTools(server, hub) {
     },
     ({ action, promptText, tabId }) => withToolErrorHandling(
       () => hub.callExtension("dialog", { action, promptText, tabId })
+    )
+  );
+  server.tool(
+    "chrome_reload_extension",
+    "Reload the companion Chrome extension (chrome.runtime.reload) and automatically refresh the active/controlled tab so updated extension code takes effect without manual chrome://extensions clicks.",
+    {
+      refreshTabs: z.boolean().optional().describe("Reload active/controlled browser tab after extension reload (default true)")
+    },
+    ({ refreshTabs }) => withToolErrorHandling(
+      () => hub.callExtension("reload_extension", { refreshTabs: refreshTabs ?? true })
     )
   );
 }

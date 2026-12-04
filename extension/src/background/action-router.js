@@ -581,6 +581,24 @@ export async function handleAction(action, params) {
     await persistAndBroadcastState();
     return getHudSnapshot();
   }
+  if (action === "reload_extension") {
+    const refreshTabs = params.refreshTabs !== false;
+    await chrome.storage.local.set({
+      pendingReloadState: {
+        refreshTabs,
+        targetTabId: runtimeState.lastControlledTabId,
+        requestedAt: Date.now(),
+      },
+    });
+    setTimeout(() => {
+      chrome.runtime.reload();
+    }, 60);
+    return {
+      reloading: true,
+      refreshTabs,
+      targetTabId: runtimeState.lastControlledTabId,
+    };
+  }
 
   if (runtimeState.paused && MUTATING_ACTIONS.has(action)) {
     throw new Error(

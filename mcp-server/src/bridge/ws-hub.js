@@ -291,7 +291,13 @@ export class BridgeHubManager {
       try {
         const body = await this.readJsonBody(req);
         const action = String(body.action || "");
-        const allowed = new Set(["toggle_pause", "set_theme", "set_dock", "set_visibility"]);
+        const allowed = new Set([
+          "toggle_pause",
+          "set_theme",
+          "set_dock",
+          "set_visibility",
+          "reload_extension",
+        ]);
         if (!allowed.has(action)) {
           this.sendJson(res, 400, { ok: false, error: "Unsupported control action" });
           return;

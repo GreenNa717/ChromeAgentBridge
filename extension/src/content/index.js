@@ -2,8 +2,9 @@
  * 页面内容脚本主入口模块
  *
  * 职责说明：
- * 1. 仅在顶层页面 (`window.top === window`) 挂载可视化 HUD 与虚拟光标；子 iframe 使用静默空实现，避免重复渲染状态栏。
- * 2. 实例化快照采集器与 DOM 动作执行器，并监听 `hud_state`、`dom_action` 与 `dom_batch` 消息。
+ * 1. 仅在顶层页面 (`window.top === window`) 挂载可视化 HUD 与虚拟光标；子 iframe 使用静默空实现。
+ * 2. 若旧版扩展重载导致原注入上下文失效，自动清理旧 HUD DOM 并挂载新版脚本，无需手动刷新。
+ * 3. 实例化快照采集器与 DOM 动作执行器，并监听 `hud_state`、`dom_action` 与 `dom_batch` 消息。
  */
 
 import { HudOverlayController } from "./hud.js";
@@ -28,15 +29,44 @@ function createChildFrameHudStub() {
 }
 
 (() => {
-  if (window.__AGY_CHROME_BRIDGE_LOADED__) return;
+  if (window.__AGY_CHROME_BRIDGE_LOADED__) {
+    let stillAlive = false;
+    try {
+      stillAlive =
+        typeof window.__AGY_CHROME_BRIDGE_PING__ === "function" &&
+        window.__AGY_CHROME_BRIDGE_PING__();
+    } catch {
+      stillAlive = false;
+    }
+    if (stillAlive) return;
+    if (typeof window.__AGY_CHROME_BRIDGE_CLEANUP__ === "function") {
+      try {
+        window.__AGY_CHROME_BRIDGE_CLEANUP__();
+      } catch {
+        // 忽略旧上下文清理异常
+      }
+    }
+  }
+
+  // 兜底移除残留的历史 HUD 宿主节点
+  document.getElementById("agy-chrome-bridge-host")?.remove();
+  document.getElementById("agy-chrome-bridge-offset-style")?.remove();
+
   window.__AGY_CHROME_BRIDGE_LOADED__ = true;
+  window.__AGY_CHROME_BRIDGE_PING__ = () => {
+    try {
+      return Boolean(chrome.runtime?.id);
+    } catch {
+      return false;
+    }
+  };
 
   const isTopFrame = window.top === window;
   const hud = isTopFrame ? new HudOverlayController() : createChildFrameHudStub();
   const snapshot = new SnapshotCollector(hud.host);
   const executor = new DomActionExecutor(hud, snapshot);
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const onMessage = (msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== "object") return false;
 
     if (msg.type === "hud_state") {
@@ -90,5 +120,18 @@ function createChildFrameHudStub() {
     }
 
     return false;
-  });
+  };
+
+  chrome.runtime.onMessage.addListener(onMessage);
+
+  window.__AGY_CHROME_BRIDGE_CLEANUP__ = () => {
+    try {
+      chrome.runtime.onMessage.removeListener(onMessage);
+    } catch {
+      // ignore
+    }
+    hud.host?.remove();
+    hud.pageOffsetStyle?.remove();
+    window.__AGY_CHROME_BRIDGE_LOADED__ = false;
+  };
 })();

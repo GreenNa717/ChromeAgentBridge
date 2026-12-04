@@ -7,6 +7,7 @@
 
 import {
   runtimeState,
+  isInjectableUrl,
   loadInitialState,
   pushActionLog,
   getHudSnapshot,
@@ -184,6 +185,46 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 /**
+ * 扩展重载后自动刷新当前活跃或最近受控的标签页，并热替换注入最新内容脚本
+ * @param {{ refreshTabs?: boolean, targetTabId?: number | null, requestedAt?: number }} pending 重载标记对象
+ * @returns {Promise<void>}
+ */
+async function applyPostReloadTabRefresh(pending) {
+  if (!pending || typeof pending.requestedAt !== "number") return;
+  if (Date.now() - pending.requestedAt > 15000) return;
+  if (!pending.refreshTabs) return;
+
+  try {
+    const tabIdsToReload = new Set();
+    const activeTabs = await chrome.tabs.query({ active: true });
+    for (const t of activeTabs) {
+      if (t.id && isInjectableUrl(t.url)) {
+        tabIdsToReload.add(t.id);
+      }
+    }
+    if (typeof pending.targetTabId === "number") {
+      try {
+        const controlled = await chrome.tabs.get(pending.targetTabId);
+        if (controlled?.id && isInjectableUrl(controlled.url)) {
+          tabIdsToReload.add(controlled.id);
+        }
+      } catch {
+        // 忽略已关闭标签页
+      }
+    }
+
+    for (const tabId of tabIdsToReload) {
+      await chrome.tabs.reload(tabId).catch(() => {});
+    }
+
+    pushActionLog("idle", `扩展已自动重载并刷新 ${tabIdsToReload.size} 个页面`);
+    await persistAndBroadcastState();
+  } catch {
+    // 忽略标签刷新异常
+  }
+}
+
+/**
  * 引导初始化后台状态并启动保活定时器和 WebSocket 连接
  * @returns {Promise<void>}
  */
@@ -191,6 +232,12 @@ async function bootstrapBackground() {
   await loadInitialState();
   chrome.alarms.create("keepalive", { periodInMinutes: 1 });
   wsClient.connect();
+
+  const stored = await chrome.storage.local.get(["pendingReloadState"]);
+  if (stored.pendingReloadState) {
+    await chrome.storage.local.remove("pendingReloadState");
+    await applyPostReloadTabRefresh(stored.pendingReloadState);
+  }
 }
 
 chrome.runtime.onInstalled.addListener(bootstrapBackground);

@@ -1325,6 +1325,24 @@ async function handleAction(action, params) {
     await persistAndBroadcastState();
     return getHudSnapshot();
   }
+  if (action === "reload_extension") {
+    const refreshTabs = params.refreshTabs !== false;
+    await chrome.storage.local.set({
+      pendingReloadState: {
+        refreshTabs,
+        targetTabId: runtimeState.lastControlledTabId,
+        requestedAt: Date.now()
+      }
+    });
+    setTimeout(() => {
+      chrome.runtime.reload();
+    }, 60);
+    return {
+      reloading: true,
+      refreshTabs,
+      targetTabId: runtimeState.lastControlledTabId
+    };
+  }
   if (runtimeState.paused && MUTATING_ACTIONS.has(action)) {
     throw new Error(
       "Chrome \u63A7\u5236\u5DF2\u88AB\u6682\u505C\uFF08\u4EBA\u5DE5\u63A5\u7BA1\u6216\u4FDD\u62A4\u786E\u8BA4\u4E2D\uFF09\u3002\u8BF7\u63D0\u793A\u7528\u6237\u5728\u72B6\u6001\u680F\u3001\u6269\u5C55\u5F39\u7A97\u6216\u6258\u76D8\u70B9\u51FB\u300C\u7EE7\u7EED\u300D\u540E\u518D\u8BD5\u3002"
@@ -1774,10 +1792,45 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     wsClient.ensureConnected();
   }
 });
+async function applyPostReloadTabRefresh(pending) {
+  if (!pending || typeof pending.requestedAt !== "number") return;
+  if (Date.now() - pending.requestedAt > 15e3) return;
+  if (!pending.refreshTabs) return;
+  try {
+    const tabIdsToReload = /* @__PURE__ */ new Set();
+    const activeTabs = await chrome.tabs.query({ active: true });
+    for (const t of activeTabs) {
+      if (t.id && isInjectableUrl(t.url)) {
+        tabIdsToReload.add(t.id);
+      }
+    }
+    if (typeof pending.targetTabId === "number") {
+      try {
+        const controlled = await chrome.tabs.get(pending.targetTabId);
+        if (controlled?.id && isInjectableUrl(controlled.url)) {
+          tabIdsToReload.add(controlled.id);
+        }
+      } catch {
+      }
+    }
+    for (const tabId of tabIdsToReload) {
+      await chrome.tabs.reload(tabId).catch(() => {
+      });
+    }
+    pushActionLog("idle", `\u6269\u5C55\u5DF2\u81EA\u52A8\u91CD\u8F7D\u5E76\u5237\u65B0 ${tabIdsToReload.size} \u4E2A\u9875\u9762`);
+    await persistAndBroadcastState();
+  } catch {
+  }
+}
 async function bootstrapBackground() {
   await loadInitialState();
   chrome.alarms.create("keepalive", { periodInMinutes: 1 });
   wsClient.connect();
+  const stored = await chrome.storage.local.get(["pendingReloadState"]);
+  if (stored.pendingReloadState) {
+    await chrome.storage.local.remove("pendingReloadState");
+    await applyPostReloadTabRefresh(stored.pendingReloadState);
+  }
 }
 chrome.runtime.onInstalled.addListener(bootstrapBackground);
 chrome.runtime.onStartup.addListener(bootstrapBackground);

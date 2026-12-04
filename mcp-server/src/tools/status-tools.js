@@ -58,4 +58,16 @@ export function registerStatusTools(server, hub) {
         hub.callExtension("dialog", { action, promptText, tabId })
       )
   );
+
+  server.tool(
+    "chrome_reload_extension",
+    "Reload the companion Chrome extension (chrome.runtime.reload) and automatically refresh the active/controlled tab so updated extension code takes effect without manual chrome://extensions clicks.",
+    {
+      refreshTabs: z.boolean().optional().describe("Reload active/controlled browser tab after extension reload (default true)"),
+    },
+    ({ refreshTabs }) =>
+      withToolErrorHandling(() =>
+        hub.callExtension("reload_extension", { refreshTabs: refreshTabs ?? true })
+      )
+  );
 }

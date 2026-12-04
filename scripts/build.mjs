@@ -5,21 +5,25 @@
  * 1. 使用 esbuild 并行编译后端（mcp-server/dist/index.js）与扩展前后端（extension/dist/*.js）。
  * 2. 使用 Windows 内置 .NET csc.exe 将桌面托盘程序编译为轻量单文件 `dist/ChromeAgentBridge.exe`。
  * 3. 调用 `--register-shortcut` 自动刷新 Windows 开始菜单快捷方式以便在 Windows 搜索中被检索。
+ * 4. 若本机桥接服务和 Chrome 扩展在线，自动触发 `reload_extension` 重载扩展并刷新当前页面。
  */
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
+const BRIDGE_PORT = Number.parseInt(process.env.CHROME_BRIDGE_PORT || "18923", 10);
 
 /** 解析命令行开关 */
 const args = new Set(process.argv.slice(2));
 const jsOnly = args.has("--js-only");
 const exeOnly = args.has("--exe-only");
+const noReload = args.has("--no-reload");
 
 /**
  * 并行编译后端与扩展前端 JS 产物
@@ -142,6 +146,64 @@ function buildTrayExe() {
 }
 
 /**
+ * 若当前本机 Hub 已启动且 Chrome 扩展在线，自动发送重载扩展并刷新活跃标签页指令
+ * @returns {Promise<void>}
+ */
+function triggerExtensionAutoReload() {
+  return new Promise((resolve) => {
+    const body = JSON.stringify({
+      action: "reload_extension",
+      params: { refreshTabs: true },
+    });
+
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: BRIDGE_PORT,
+        path: "/control",
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+        timeout: 900,
+      },
+      (res) => {
+        let raw = "";
+        res.on("data", (chunk) => {
+          raw += chunk;
+        });
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(raw);
+            if (res.statusCode === 200 && parsed?.ok) {
+              console.log("[build] 已自动通知 Chrome 重载扩展并刷新当前页面");
+            } else {
+              console.log(`[build] 未触发扩展自动重载 (${parsed?.error || res.statusCode})`);
+            }
+          } catch {
+            // 忽略解析异常
+          }
+          resolve();
+        });
+      }
+    );
+
+    req.on("timeout", () => {
+      req.destroy();
+      resolve();
+    });
+    req.on("error", () => {
+      // Hub 未运行属于正常状态，静默跳过
+      resolve();
+    });
+
+    req.write(body);
+    req.end();
+  });
+}
+
+/**
  * 构建脚本主入口
  */
 async function main() {
@@ -151,6 +213,9 @@ async function main() {
   }
   if (!jsOnly && process.platform === "win32") {
     buildTrayExe();
+  }
+  if (!exeOnly && !noReload) {
+    await triggerExtensionAutoReload();
   }
   const totalMs = Math.round(performance.now() - totalStart);
   console.log(`[build] 全部构建完成，总耗时 ${totalMs} ms`);

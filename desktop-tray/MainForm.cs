@@ -33,7 +33,7 @@ namespace ChromeAgentBridgeTray
         private Button _togglePauseBtn;
         private Button _autoStartBtn;
         private Button _openExtBtn;
-        private Button _registerShortcutBtn;
+        private Button _reloadExtBtn;
         private Button _hideTrayBtn;
         private Button _exitAppBtn;
         private Label _hintLabel;
@@ -187,8 +187,19 @@ namespace ChromeAgentBridgeTray
                 System.Diagnostics.Process.Start("explorer.exe", _manager.ExtensionDir);
             };
 
-            _registerShortcutBtn = CreateFlatButton("注册开始菜单", 18 + halfW + 12, 114, halfW, 36);
-            _registerShortcutBtn.Click += (s, e) => RegisterSearchShortcut();
+            _reloadExtBtn = CreateFlatButton("重载扩展刷新", 18 + halfW + 12, 114, halfW, 36);
+            _reloadExtBtn.Click += (s, e) =>
+            {
+                bool ok = _manager.SendControl(
+                    _config.Port,
+                    "reload_extension",
+                    new Dictionary<string, object> { { "refreshTabs", true } }
+                );
+                if (!ok)
+                {
+                    MessageBox.Show("当前未检测到在线的 Chrome 扩展，请先确保扩展已启用连接。", "重载跳过", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            };
 
             _hideTrayBtn = CreateFlatButton("隐藏到托盘", 18, 162, halfW, 36);
             _hideTrayBtn.Click += (s, e) => Hide();
@@ -201,7 +212,7 @@ namespace ChromeAgentBridgeTray
             _actionCard.Controls.Add(_togglePauseBtn);
             _actionCard.Controls.Add(_autoStartBtn);
             _actionCard.Controls.Add(_openExtBtn);
-            _actionCard.Controls.Add(_registerShortcutBtn);
+            _actionCard.Controls.Add(_reloadExtBtn);
             _actionCard.Controls.Add(_hideTrayBtn);
             _actionCard.Controls.Add(_exitAppBtn);
             Controls.Add(_actionCard);
@@ -374,24 +385,6 @@ namespace ChromeAgentBridgeTray
             catch (Exception ex)
             {
                 MessageBox.Show(ex.Message, "操作失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-        }
-
-        /// <summary>
-        /// 手动触发 Windows 开始菜单快捷方式注册
-        /// </summary>
-        private void RegisterSearchShortcut()
-        {
-            try
-            {
-                string path = ShortcutHelper.RegisterStartMenuShortcut(Application.ExecutablePath, _manager.ProjectRoot);
-                _config.ShortcutRegistered = true;
-                AppConfigStore.Save(_config);
-                MessageBox.Show("已注册到开始菜单，现在可在 Windows 搜索中直接搜索 ChromeAgentBridge。\n位置: " + path, "注册成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(ex.Message, "注册失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 

@@ -169,6 +169,14 @@ namespace ChromeAgentBridgeTray
             menu.Items.Add(_autoStartMenuItem);
             UpdateAutoStartMenuCheck();
 
+            menu.Items.Add("重载 Chrome 扩展并刷新页面", null, (s, e) =>
+            {
+                _manager.SendControl(
+                    _config.Port,
+                    "reload_extension",
+                    new System.Collections.Generic.Dictionary<string, object> { { "refreshTabs", true } }
+                );
+            });
             menu.Items.Add("重启本地桥接服务", null, (s, e) =>
             {
                 try

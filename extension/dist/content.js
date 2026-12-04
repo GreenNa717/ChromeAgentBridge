@@ -1794,13 +1794,36 @@
     };
   }
   (() => {
-    if (window.__AGY_CHROME_BRIDGE_LOADED__) return;
+    if (window.__AGY_CHROME_BRIDGE_LOADED__) {
+      let stillAlive = false;
+      try {
+        stillAlive = typeof window.__AGY_CHROME_BRIDGE_PING__ === "function" && window.__AGY_CHROME_BRIDGE_PING__();
+      } catch {
+        stillAlive = false;
+      }
+      if (stillAlive) return;
+      if (typeof window.__AGY_CHROME_BRIDGE_CLEANUP__ === "function") {
+        try {
+          window.__AGY_CHROME_BRIDGE_CLEANUP__();
+        } catch {
+        }
+      }
+    }
+    document.getElementById("agy-chrome-bridge-host")?.remove();
+    document.getElementById("agy-chrome-bridge-offset-style")?.remove();
     window.__AGY_CHROME_BRIDGE_LOADED__ = true;
+    window.__AGY_CHROME_BRIDGE_PING__ = () => {
+      try {
+        return Boolean(chrome.runtime?.id);
+      } catch {
+        return false;
+      }
+    };
     const isTopFrame = window.top === window;
     const hud = isTopFrame ? new HudOverlayController() : createChildFrameHudStub();
     const snapshot = new SnapshotCollector(hud.host);
     const executor = new DomActionExecutor(hud, snapshot);
-    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    const onMessage = (msg, _sender, sendResponse) => {
       if (!msg || typeof msg !== "object") return false;
       if (msg.type === "hud_state") {
         if (isTopFrame) hud.renderState(msg.payload);
@@ -1845,6 +1868,16 @@
         return true;
       }
       return false;
-    });
+    };
+    chrome.runtime.onMessage.addListener(onMessage);
+    window.__AGY_CHROME_BRIDGE_CLEANUP__ = () => {
+      try {
+        chrome.runtime.onMessage.removeListener(onMessage);
+      } catch {
+      }
+      hud.host?.remove();
+      hud.pageOffsetStyle?.remove();
+      window.__AGY_CHROME_BRIDGE_LOADED__ = false;
+    };
   })();
 })();
