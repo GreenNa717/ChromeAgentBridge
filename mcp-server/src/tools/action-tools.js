@@ -28,10 +28,11 @@ function assertClickTargetProvided(params) {
 export function registerActionTools(server, hub) {
   server.tool(
     "chrome_click",
-    "Move the HUD cursor to an element or (x, y) viewport coordinates, highlight it, and click with real clientX/clientY coordinates. Supports doubleClick, right/middle button, modifiers, and optional trusted CDP mode.",
+    "Move the HUD cursor to an element or (x, y) viewport coordinates, highlight it, and click with real clientX/clientY coordinates. Supports doubleClick, right/middle button, modifiers, iframes, and optional trusted CDP mode.",
     {
-      uid: z.string().optional().describe("Element uid from chrome_snapshot (e.g. e12)"),
+      uid: z.string().optional().describe("Element uid from chrome_snapshot (e.g. e12 or f2_e3)"),
       selector: z.string().optional().describe("CSS selector fallback"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
       x: z.number().optional().describe("Viewport X coordinate (useful for Canvas or exact points)"),
       y: z.number().optional().describe("Viewport Y coordinate (useful for Canvas or exact points)"),
       offsetX: z.number().optional().describe("Horizontal pixel offset from element center"),
@@ -57,6 +58,7 @@ export function registerActionTools(server, hub) {
     {
       uid: z.string().optional().describe("Element uid from chrome_snapshot"),
       selector: z.string().optional().describe("CSS selector fallback"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
       x: z.number().optional().describe("Viewport X coordinate"),
       y: z.number().optional().describe("Viewport Y coordinate"),
       offsetX: z.number().optional().describe("Horizontal offset from element center"),
@@ -93,6 +95,7 @@ export function registerActionTools(server, hub) {
       offsetY: z.number().optional().describe("Relative Y delta from source point (if toUid/toX omitted)"),
       steps: z.number().int().min(2).max(60).optional().describe("Number of interpolated move steps (default 10)"),
       durationMs: z.number().int().min(40).max(3000).optional().describe("Total drag duration in ms (default 140)"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when dragging inside an iframe"),
       trusted: z.boolean().optional().describe("Use chrome.debugger CDP mouse events for isTrusted=true"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
       label: z.string().optional().describe("Optional short description shown in the on-page HUD"),
@@ -107,12 +110,13 @@ export function registerActionTools(server, hub) {
       text: z.string().describe("Text value to enter"),
       uid: z.string().optional().describe("Element uid from chrome_snapshot"),
       selector: z.string().optional().describe("CSS selector fallback"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
       clear: z.boolean().optional().describe("Clear existing value before typing (default true)"),
       pressEnter: z.boolean().optional().describe("Dispatch Enter key after typing (default false)"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
       label: z.string().optional().describe("Optional short description shown in the on-page HUD"),
     },
-    ({ text, uid, selector, clear, pressEnter, tabId, label }) =>
+    ({ text, uid, selector, frameId, clear, pressEnter, tabId, label }) =>
       withToolErrorHandling(async () => {
         if (!uid && !selector) {
           throw new Error("Provide either uid or selector.");
@@ -121,6 +125,7 @@ export function registerActionTools(server, hub) {
           text,
           uid,
           selector,
+          frameId,
           clear: clear ?? true,
           pressEnter: pressEnter ?? false,
           tabId,
@@ -130,20 +135,41 @@ export function registerActionTools(server, hub) {
   );
 
   server.tool(
+    "chrome_set_input_files",
+    "Assign one or more local file paths directly to an <input type='file'> element via CDP without opening a native OS file picker.",
+    {
+      files: z.array(z.string().min(1)).min(1).describe("Absolute local file paths to attach"),
+      uid: z.string().optional().describe("File input uid from chrome_snapshot"),
+      selector: z.string().optional().describe("CSS selector for the <input type='file'> element"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z.string().optional().describe("Optional short description shown in the on-page HUD"),
+    },
+    ({ files, uid, selector, frameId, tabId, label }) =>
+      withToolErrorHandling(async () => {
+        if (!uid && !selector) {
+          throw new Error("Provide either uid or selector.");
+        }
+        return hub.callExtension("set_input_files", { files, uid, selector, frameId, tabId, label });
+      })
+  );
+
+  server.tool(
     "chrome_select_option",
     "Select an option in a <select> dropdown by value or visible label text.",
     {
       uid: z.string().optional().describe("Select element uid from chrome_snapshot"),
       selector: z.string().optional().describe("CSS selector fallback"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
       value: z.string().optional().describe("Option value attribute"),
       text: z.string().optional().describe("Option visible text"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
     },
-    ({ uid, selector, value, text, tabId }) =>
+    ({ uid, selector, frameId, value, text, tabId }) =>
       withToolErrorHandling(async () => {
         if (!uid && !selector) throw new Error("Provide either uid or selector.");
         if (value === undefined && text === undefined) throw new Error("Provide value or text.");
-        return hub.callExtension("select_option", { uid, selector, value, text, tabId });
+        return hub.callExtension("select_option", { uid, selector, frameId, value, text, tabId });
       })
   );
 
@@ -155,12 +181,13 @@ export function registerActionTools(server, hub) {
       modifiers: z.array(modifierEnum).optional().describe("Modifier keys held during key press, e.g. ['ctrl'] or ['ctrl', 'shift']"),
       uid: z.string().optional().describe("Optional target element uid"),
       selector: z.string().optional().describe("Optional target CSS selector"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
       trusted: z.boolean().optional().describe("Use chrome.debugger CDP Input.dispatchKeyEvent for isTrusted=true"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
     },
-    ({ key, modifiers, uid, selector, trusted, tabId }) =>
+    ({ key, modifiers, uid, selector, frameId, trusted, tabId }) =>
       withToolErrorHandling(() =>
-        hub.callExtension("press_key", { key, modifiers, uid, selector, trusted, tabId })
+        hub.callExtension("press_key", { key, modifiers, uid, selector, frameId, trusted, tabId })
       )
   );
 
@@ -174,6 +201,7 @@ export function registerActionTools(server, hub) {
       containerSelector: z.string().optional().describe("CSS selector for an internal scrollable container"),
       uid: z.string().optional().describe("Scroll a specific target element uid into view"),
       selector: z.string().optional().describe("Scroll a specific CSS selector into view"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when scrolling inside an iframe"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
     },
     (params) =>
@@ -185,6 +213,7 @@ export function registerActionTools(server, hub) {
           containerSelector: params.containerSelector,
           uid: params.uid,
           selector: params.selector,
+          frameId: params.frameId,
           tabId: params.tabId,
         })
       )
@@ -196,19 +225,20 @@ export function registerActionTools(server, hub) {
     {
       text: z.string().optional().describe("Wait until visible page text includes this substring"),
       selector: z.string().optional().describe("Wait until this CSS selector exists in the DOM"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when waiting inside an iframe"),
       ms: z.number().int().min(100).max(30000).optional().describe("Timeout or fixed sleep in milliseconds (default 8000 if text/selector given, else 1000)"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
     },
-    ({ text, selector, ms, tabId }) =>
+    ({ text, selector, frameId, ms, tabId }) =>
       withToolErrorHandling(() => {
         const timeoutMs = ms ?? (text || selector ? 8000 : 1000);
-        return hub.callExtension("wait", { text, selector, ms: timeoutMs, tabId }, timeoutMs + 5000);
+        return hub.callExtension("wait", { text, selector, frameId, ms: timeoutMs, tabId }, timeoutMs + 5000);
       })
   );
 
   server.tool(
     "chrome_batch",
-    "Execute a sequence of browser actions (click, double_click, drag, fill, press_key, scroll, wait, navigate, snapshot, set_status) in a single MCP round-trip to minimize latency.",
+    "Execute a sequence of browser actions (click, double_click, drag, fill, set_input_files, dialog, press_key, scroll, wait, navigate, snapshot, set_status) in a single MCP round-trip to minimize latency.",
     {
       actions: z
         .array(
@@ -219,6 +249,8 @@ export function registerActionTools(server, hub) {
               "double_click",
               "drag",
               "fill",
+              "set_input_files",
+              "dialog",
               "select_option",
               "press_key",
               "scroll",

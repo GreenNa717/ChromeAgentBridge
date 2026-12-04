@@ -1,8 +1,8 @@
 /**
  * Chrome 扩展 Service Worker 后台入口模块
  *
- * 负责初始化存储状态、调试器生命周期、WebSocket 长连接保活，
- * 并统一响应来自页面 HUD 与扩展弹窗的控制消息。
+ * 负责初始化存储状态、调试器生命周期、新标签追踪、WebSocket 长连接保活，
+ * 并统一响应来自页面 HUD 与扩展弹窗的控制消息（含域名保护与敏感操作拦截配置）。
  */
 
 import {
@@ -11,15 +11,24 @@ import {
   pushActionLog,
   getHudSnapshot,
   persistAndBroadcastState,
+  parseDomainRules,
+  approveCurrentTabAfterResume,
+  clearApprovedProtectedTabs,
 } from "../storage/state-store.js";
 import { initDebuggerLifecycleListeners } from "./cdp-input.js";
 import { BridgeWsClient } from "./ws-client.js";
-import { handleAction, resolveTab, sendToTabContent } from "./action-router.js";
+import {
+  handleAction,
+  initTabTrackingListeners,
+  resolveTab,
+  sendToTabContent,
+} from "./action-router.js";
 
 /** 全局 WebSocket 客户端实例 */
 const wsClient = new BridgeWsClient(handleAction);
 
 initDebuggerLifecycleListeners();
+initTabTrackingListeners();
 
 /**
  * 扩展内部消息处理映射表（按消息 type 路由，方便扩展新控制指令）
@@ -32,14 +41,22 @@ const MESSAGE_HANDLERS = {
     return false;
   },
 
-  /** 切换人工暂停 / 恢复接管状态 */
+  /** 切换人工暂停 / 恢复接管状态（恢复时自动放行当前标签页域名） */
   hud_toggle_pause(_msg, sendResponse) {
     runtimeState.paused = !runtimeState.paused;
-    pushActionLog(
-      runtimeState.paused ? "paused" : "idle",
-      runtimeState.paused ? "已由用户暂停（人工接管中）" : "已恢复 AI 操控"
-    );
-    persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+    (async () => {
+      if (runtimeState.paused) {
+        clearApprovedProtectedTabs();
+      } else {
+        await approveCurrentTabAfterResume();
+      }
+      pushActionLog(
+        runtimeState.paused ? "paused" : "idle",
+        runtimeState.paused ? "已由用户暂停（人工接管中）" : "已恢复 AI 操控"
+      );
+      await persistAndBroadcastState();
+      sendResponse(getHudSnapshot());
+    })();
     return true;
   },
 
@@ -81,6 +98,18 @@ const MESSAGE_HANDLERS = {
     return false;
   },
 
+  /** 更新受保护域名规则与高风险操作确认开关 */
+  popup_update_protection(msg, sendResponse) {
+    if (typeof msg.domainsText === "string") {
+      runtimeState.protectedDomains = parseDomainRules(msg.domainsText);
+    }
+    if (typeof msg.guardSensitiveActions === "boolean") {
+      runtimeState.guardSensitiveActions = msg.guardSensitiveActions;
+    }
+    persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+    return true;
+  },
+
   /** 清空历史操作时间线日志 */
   hud_clear_logs(_msg, sendResponse) {
     runtimeState.actionLog = [];
@@ -118,12 +147,17 @@ const MESSAGE_HANDLERS = {
         const tab = await resolveTab();
         pushActionLog("working", "测试提示：状态栏、高亮框与虚拟光标工作正常");
         await persistAndBroadcastState();
-        const res = await sendToTabContent(tab.id, {
-          type: "dom_action",
-          action: "test_hud",
-          params: {},
-          hudSnapshot: getHudSnapshot(),
-        });
+        const res = await sendToTabContent(
+          tab.id,
+          {
+            type: "dom_action",
+            action: "test_hud",
+            params: {},
+            hudSnapshot: getHudSnapshot(),
+          },
+          true,
+          0
+        );
         if (res && res.__error) {
           sendResponse({ ok: false, error: res.__error });
         } else {

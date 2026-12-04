@@ -1,14 +1,19 @@
 using System;
 using System.IO;
+using Microsoft.Win32;
 
 namespace ChromeAgentBridgeTray
 {
     /// <summary>
-    /// Windows 开始菜单快捷方式注册辅助类。
-    /// 通过向当前用户的开始菜单程序目录写入 `.lnk` 快捷方式，使 Windows 搜索可直接检索启动本应用。
+    /// Windows 开始菜单快捷方式与开机自启注册辅助类。
+    /// 通过向开始菜单程序目录写入 `.lnk` 快捷方式使 Windows 搜索可见，
+    /// 并通过当前用户注册表 Run 键管理免管理员权限的开机自启。
     /// </summary>
     public static class ShortcutHelper
     {
+        private const string RunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string AutoStartValueName = "ChromeAgentBridge";
+
         /// <summary>
         /// 获取开始菜单快捷方式完整路径
         /// </summary>
@@ -59,6 +64,54 @@ namespace ChromeAgentBridgeTray
             shortcut.Save();
 
             return shortcutPath;
+        }
+
+        /// <summary>
+        /// 检查当前用户是否已开启开机自启
+        /// </summary>
+        /// <returns>是否已写入开机启动项</returns>
+        public static bool IsAutoStartEnabled()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunRegistryKey, false))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue(AutoStartValueName);
+                    return val != null && !string.IsNullOrWhiteSpace(val.ToString());
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 设置或取消当前用户的开机静默自启（启动后直接隐藏到系统托盘）
+        /// </summary>
+        /// <param name="enabled">true 启用自启，false 移除自启</param>
+        /// <param name="exePath">可执行文件绝对路径</param>
+        public static void SetAutoStart(bool enabled, string exePath)
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunRegistryKey, true))
+            {
+                if (key == null)
+                {
+                    throw new InvalidOperationException("无法打开当前用户开机启动注册表项。");
+                }
+                if (enabled)
+                {
+                    key.SetValue(AutoStartValueName, "\"" + exePath + "\" --minimized", RegistryValueKind.String);
+                }
+                else
+                {
+                    if (key.GetValue(AutoStartValueName) != null)
+                    {
+                        key.DeleteValue(AutoStartValueName, false);
+                    }
+                }
+            }
         }
     }
 }

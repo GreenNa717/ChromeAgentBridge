@@ -2,8 +2,8 @@
  * Chrome 扩展弹窗前端交互控制器模块
  *
  * 职责说明：
- * 1. 读取并渲染后台最新连接、暂停、停靠方位与自定义主题状态。
- * 2. 响应用户点击事件，向 Service Worker 发送配置变更或测试指令。
+ * 1. 读取并渲染后台最新连接、暂停、停靠方位、主题及受保护域名配置状态。
+ * 2. 响应用户点击事件，向 Service Worker 发送配置变更、保护规则更新或测试指令。
  */
 
 /**
@@ -24,9 +24,15 @@ class PopupController {
     this.testHudBtn = document.getElementById("testHudBtn");
     this.clearLogsBtn = document.getElementById("clearLogsBtn");
     this.customAccentInput = document.getElementById("customAccentInput");
+    this.protectedDomainsInput = document.getElementById("protectedDomainsInput");
+    this.guardToggleBtn = document.getElementById("guardToggleBtn");
+    this.saveProtectionBtn = document.getElementById("saveProtectionBtn");
     this.dockButtons = Array.from(document.querySelectorAll("[data-dock]"));
     this.themeButtons = Array.from(document.querySelectorAll("[data-theme-choice]"));
     this.accentSwatches = Array.from(document.querySelectorAll("[data-accent]"));
+
+    /** 当前是否开启高风险操作确认 */
+    this.guardEnabled = true;
 
     this.bindEvents();
   }
@@ -81,6 +87,16 @@ class PopupController {
     for (const btn of this.dockButtons) {
       btn.classList.toggle("active-choice", btn.dataset.dock === activeDock);
     }
+
+    if (document.activeElement !== this.protectedDomainsInput && Array.isArray(state.protectedDomains)) {
+      this.protectedDomainsInput.value = state.protectedDomains.join(", ");
+    }
+
+    this.guardEnabled = state.guardSensitiveActions !== false;
+    this.guardToggleBtn.textContent = this.guardEnabled
+      ? "高风险确认：已开启"
+      : "高风险确认：已关闭";
+    this.guardToggleBtn.className = this.guardEnabled ? "good" : "";
   }
 
   /**
@@ -117,6 +133,30 @@ class PopupController {
       chrome.runtime.sendMessage(
         { type: "hud_set_theme", accent: this.customAccentInput.value },
         (s) => this.render(s)
+      );
+    });
+
+    this.guardToggleBtn.addEventListener("click", () => {
+      chrome.runtime.sendMessage(
+        {
+          type: "popup_update_protection",
+          guardSensitiveActions: !this.guardEnabled,
+        },
+        (s) => this.render(s)
+      );
+    });
+
+    this.saveProtectionBtn.addEventListener("click", () => {
+      chrome.runtime.sendMessage(
+        {
+          type: "popup_update_protection",
+          domainsText: this.protectedDomainsInput.value,
+          guardSensitiveActions: this.guardEnabled,
+        },
+        (s) => {
+          this.render(s);
+          this.statusMsgEl.textContent = "已保存保护域名规则";
+        }
       );
     });
 

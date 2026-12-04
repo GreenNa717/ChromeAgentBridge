@@ -44,6 +44,15 @@
   </section>
 
   <section class="card">
+    <div class="label">敏感操作与域名保护（英文逗号分隔）</div>
+    <input id="protectedDomainsInput" type="text" placeholder="例如：alipay.com, paypal.com, bank" />
+    <div class="row-between">
+      <button id="guardToggleBtn" type="button">高风险确认：已开启</button>
+      <button id="saveProtectionBtn" class="primary" type="button">保存规则</button>
+    </div>
+  </section>
+
+  <section class="card">
     <div class="label">本地 MCP WebSocket 地址</div>
     <div class="row">
       <input id="wsUrlInput" type="text" value="ws://127.0.0.1:18923" />

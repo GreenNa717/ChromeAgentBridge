@@ -1,19 +1,38 @@
 /**
  * 页面内容脚本主入口模块
  *
- * 负责实例化 HUD 控制器、快照采集器与 DOM 动作执行器，
- * 并监听来自后台 Service Worker 的 `hud_state`、`dom_action` 和 `dom_batch` 消息。
+ * 职责说明：
+ * 1. 仅在顶层页面 (`window.top === window`) 挂载可视化 HUD 与虚拟光标；子 iframe 使用静默空实现，避免重复渲染状态栏。
+ * 2. 实例化快照采集器与 DOM 动作执行器，并监听 `hud_state`、`dom_action` 与 `dom_batch` 消息。
  */
 
 import { HudOverlayController } from "./hud.js";
 import { SnapshotCollector } from "./snapshot.js";
 import { DomActionExecutor } from "./dom-actions.js";
 
+/**
+ * 为子 iframe 创建轻量无界面的 HUD 空壳，保持与动作执行器接口一致
+ * @returns {Record<string, any>} 空 HUD 控制器对象
+ */
+function createChildFrameHudStub() {
+  return {
+    host: null,
+    lastHudState: null,
+    renderState() {},
+    moveCursorTo() {},
+    highlightElement(el) {
+      return el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    },
+    async setOverlayHidden() {},
+  };
+}
+
 (() => {
   if (window.__AGY_CHROME_BRIDGE_LOADED__) return;
   window.__AGY_CHROME_BRIDGE_LOADED__ = true;
 
-  const hud = new HudOverlayController();
+  const isTopFrame = window.top === window;
+  const hud = isTopFrame ? new HudOverlayController() : createChildFrameHudStub();
   const snapshot = new SnapshotCollector(hud.host);
   const executor = new DomActionExecutor(hud, snapshot);
 
@@ -21,12 +40,12 @@ import { DomActionExecutor } from "./dom-actions.js";
     if (!msg || typeof msg !== "object") return false;
 
     if (msg.type === "hud_state") {
-      hud.renderState(msg.payload);
+      if (isTopFrame) hud.renderState(msg.payload);
       return false;
     }
 
     if (msg.type === "dom_action") {
-      if (msg.hudSnapshot) {
+      if (isTopFrame && msg.hudSnapshot) {
         hud.renderState(msg.hudSnapshot);
       }
       executor
@@ -39,7 +58,7 @@ import { DomActionExecutor } from "./dom-actions.js";
     }
 
     if (msg.type === "dom_batch") {
-      if (msg.hudSnapshot) {
+      if (isTopFrame && msg.hudSnapshot) {
         hud.renderState(msg.hudSnapshot);
       }
       (async () => {

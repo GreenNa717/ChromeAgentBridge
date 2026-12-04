@@ -35,13 +35,15 @@ export function registerInspectTools(server, hub) {
     "Read visible text from the whole page or a specific CSS selector.",
     {
       selector: z.string().optional().describe("Optional CSS selector to read text from"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when reading from an iframe"),
       maxLength: z.number().int().min(200).max(50000).optional().describe("Max characters to return (default 12000)"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
     },
-    ({ selector, maxLength, tabId }) =>
+    ({ selector, frameId, maxLength, tabId }) =>
       withToolErrorHandling(() =>
         hub.callExtension("get_text", {
           selector,
+          frameId,
           maxLength: maxLength ?? 12000,
           tabId,
         })
@@ -55,6 +57,7 @@ export function registerInspectTools(server, hub) {
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
       uid: z.string().optional().describe("Crop screenshot to this element uid"),
       selector: z.string().optional().describe("Crop screenshot to this CSS selector"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when cropping by CSS selector"),
       clip: z
         .object({
           x: z.number(),

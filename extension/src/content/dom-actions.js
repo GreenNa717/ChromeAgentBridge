@@ -957,5 +957,47 @@ export class DomActionExecutor {
       }
       return { ok: true };
     });
+
+    this.registerAction("tag_file_input", (params) => {
+      const el = this.snapshot.resolveTarget(params);
+      if (!(el instanceof HTMLInputElement) || el.type !== "file") {
+        throw new Error(`Target element is not <input type="file">.`);
+      }
+      const label = params.label || this.snapshot.getElementLabel(el);
+      ensureInViewport(el);
+      this.hud.highlightElement(el, `UPLOAD · ${label}`, 1500);
+      const token = `agy_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      el.setAttribute("data-agy-file-id", token);
+      return {
+        token,
+        label,
+        multiple: Boolean(el.multiple),
+        accept: el.accept || "",
+      };
+    });
+
+    this.registerAction("clear_file_input_tag", (params) => {
+      if (!params.token) return { ok: true };
+      const el = document.querySelector(`[data-agy-file-id="${params.token}"]`);
+      if (el) {
+        el.removeAttribute("data-agy-file-id");
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      return { ok: true };
+    });
+
+    this.registerAction("get_iframe_offset", (params) => {
+      const targetUrl = String(params.frameUrl || "");
+      const iframes = document.querySelectorAll("iframe, frame");
+      for (const frame of iframes) {
+        const src = frame.src || frame.getAttribute("src") || "";
+        if (targetUrl && (src === targetUrl || targetUrl.startsWith(src))) {
+          const rect = frame.getBoundingClientRect();
+          return { x: Math.round(rect.left), y: Math.round(rect.top) };
+        }
+      }
+      return { x: 0, y: 0 };
+    });
   }
 }

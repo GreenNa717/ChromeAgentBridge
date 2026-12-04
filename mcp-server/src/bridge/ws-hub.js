@@ -187,17 +187,59 @@ export class BridgeHubManager {
   }
 
   /**
-   * 处理本机 HTTP 请求（主要供桌面托盘程序与诊断工具轮询 `/health`）
+   * 读取本机 HTTP POST 请求体并解析为 JSON 对象（限制最大 64 KB）
+   * @param {http.IncomingMessage} req 请求对象
+   * @returns {Promise<Record<string, any>>} 解析后的 JSON 对象
+   */
+  readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 65536) {
+          reject(new Error("Request body too large"));
+          req.destroy();
+        }
+      });
+      req.on("end", () => {
+        if (!body.trim()) {
+          resolve({});
+          return;
+        }
+        try {
+          resolve(JSON.parse(body));
+        } catch {
+          reject(new Error("Invalid JSON body"));
+        }
+      });
+      req.on("error", reject);
+    });
+  }
+
+  /**
+   * 统一输出 JSON 格式 HTTP 响应
+   * @param {http.ServerResponse} res 响应对象
+   * @param {number} statusCode HTTP 状态码
+   * @param {Record<string, any>} payload 响应体对象
+   */
+  sendJson(res, statusCode, payload) {
+    res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify(payload));
+  }
+
+  /**
+   * 处理本机 HTTP 请求（供桌面托盘程序查询实时状态与发送联动控制指令）
    * @param {http.IncomingMessage} req 请求对象
    * @param {http.ServerResponse} res 响应对象
    */
-  handleHttpRequest(req, res) {
+  async handleHttpRequest(req, res) {
     const reqUrl = new URL(req.url || "/", `http://${this.config.host}:${this.config.port}`);
+    const extensionConnected = Boolean(
+      this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN
+    );
+
     if (req.method === "GET" && reqUrl.pathname === "/health") {
-      const extensionConnected = Boolean(
-        this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN
-      );
-      const payload = {
+      this.sendJson(res, 200, {
         ok: true,
         service: this.config.serverName,
         version: this.config.serverVersion,
@@ -207,14 +249,65 @@ export class BridgeHubManager {
         clientConnectedAt: this.clientConnectedAt,
         lastHeartbeatAt: this.lastHeartbeatAt,
         peerCount: this.peerClients.size,
-      };
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify(payload));
+      });
       return;
     }
 
-    res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ ok: false, error: "Not Found" }));
+    if (req.method === "GET" && reqUrl.pathname === "/status") {
+      if (!extensionConnected) {
+        this.sendJson(res, 200, {
+          ok: true,
+          mode: this.mode,
+          extensionConnected: false,
+          peerCount: this.peerClients.size,
+        });
+        return;
+      }
+      try {
+        const status = await this.callExtension("status", {}, 2000);
+        this.sendJson(res, 200, {
+          ok: true,
+          mode: this.mode,
+          extensionConnected: true,
+          peerCount: this.peerClients.size,
+          ...status,
+        });
+      } catch (err) {
+        this.sendJson(res, 200, {
+          ok: false,
+          mode: this.mode,
+          extensionConnected,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    if (req.method === "POST" && reqUrl.pathname === "/control") {
+      if (!extensionConnected) {
+        this.sendJson(res, 503, { ok: false, error: "Extension not connected" });
+        return;
+      }
+      try {
+        const body = await this.readJsonBody(req);
+        const action = String(body.action || "");
+        const allowed = new Set(["toggle_pause", "set_theme", "set_dock", "set_visibility"]);
+        if (!allowed.has(action)) {
+          this.sendJson(res, 400, { ok: false, error: "Unsupported control action" });
+          return;
+        }
+        const result = await this.callExtension(action, body.params || {}, 2500);
+        this.sendJson(res, 200, { ok: true, result });
+      } catch (err) {
+        this.sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    this.sendJson(res, 404, { ok: false, error: "Not Found" });
   }
 
   /**

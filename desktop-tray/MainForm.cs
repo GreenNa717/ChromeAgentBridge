@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -7,7 +8,7 @@ namespace ChromeAgentBridgeTray
     /// <summary>
     /// 桌面端简洁控制面板窗口。
     /// 遵循统一样式规范：充足留白、卡片分区、所有标题与按钮文本居中、无花哨特效。
-    /// 点击关闭按钮仅隐藏到系统托盘，避免误杀后台桥接服务。
+    /// 支持开机自启开关、主题同步扩展、一键暂停接管、查看当前受控标签页以及托盘最小化。
     /// </summary>
     public sealed class MainForm : Form
     {
@@ -20,6 +21,7 @@ namespace ChromeAgentBridgeTray
         private Panel _headerCard;
         private Label _titleLabel;
         private Label _statusSummaryLabel;
+        private Label _activeTabLabel;
         private Panel _configCard;
         private Label _portTitleLabel;
         private TextBox _portInput;
@@ -28,6 +30,8 @@ namespace ChromeAgentBridgeTray
         private Panel _actionCard;
         private Button _toggleDaemonBtn;
         private Button _restartDaemonBtn;
+        private Button _togglePauseBtn;
+        private Button _autoStartBtn;
         private Button _openExtBtn;
         private Button _registerShortcutBtn;
         private Button _hideTrayBtn;
@@ -59,7 +63,7 @@ namespace ChromeAgentBridgeTray
             RefreshStatus();
 
             _pollTimer = new Timer();
-            _pollTimer.Interval = 2000;
+            _pollTimer.Interval = 2200;
             _pollTimer.Tick += (s, e) => RefreshStatus();
             _pollTimer.Start();
         }
@@ -70,7 +74,7 @@ namespace ChromeAgentBridgeTray
         private void InitializeLayout()
         {
             Text = "ChromeAgentBridge";
-            ClientSize = new Size(420, 470);
+            ClientSize = new Size(430, 540);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -80,7 +84,7 @@ namespace ChromeAgentBridgeTray
             int cardWidth = ClientSize.Width - pad * 2;
 
             // 1. 顶部状态卡片
-            _headerCard = CreateCard(pad, 18, cardWidth, 96);
+            _headerCard = CreateCard(pad, 18, cardWidth, 114);
             _titleLabel = new Label
             {
                 Text = "ChromeAgentBridge",
@@ -94,18 +98,28 @@ namespace ChromeAgentBridgeTray
                 Text = "正在检测服务状态...",
                 Font = ThemePalette.BodyFont,
                 TextAlign = ContentAlignment.MiddleCenter,
-                Location = new Point(14, 48),
-                Size = new Size(cardWidth - 28, 36),
+                Location = new Point(14, 46),
+                Size = new Size(cardWidth - 28, 28),
+            };
+            _activeTabLabel = new Label
+            {
+                Text = "当前网页：暂无",
+                Font = ThemePalette.LabelFont,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Location = new Point(14, 78),
+                Size = new Size(cardWidth - 28, 24),
+                AutoEllipsis = true,
             };
             _headerCard.Controls.Add(_titleLabel);
             _headerCard.Controls.Add(_statusSummaryLabel);
+            _headerCard.Controls.Add(_activeTabLabel);
             Controls.Add(_headerCard);
 
-            // 2. 端口与主题配置卡片
-            _configCard = CreateCard(pad, 128, cardWidth, 108);
+            // 2. 端口与主题同步卡片
+            _configCard = CreateCard(pad, 146, cardWidth, 108);
             _portTitleLabel = new Label
             {
-                Text = "本地端口与界面外观",
+                Text = "本地端口与外观同步（切换主题同步至浏览器扩展）",
                 Font = ThemePalette.LabelFont,
                 TextAlign = ContentAlignment.MiddleCenter,
                 Location = new Point(14, 12),
@@ -116,16 +130,16 @@ namespace ChromeAgentBridgeTray
                 Text = _config.Port.ToString(),
                 TextAlign = HorizontalAlignment.Center,
                 Location = new Point(20, 44),
-                Size = new Size(110, 28),
+                Size = new Size(112, 28),
             };
-            _applyPortBtn = CreateFlatButton("保存端口", 142, 42, 102, 32);
+            _applyPortBtn = CreateFlatButton("保存端口", 144, 42, 104, 32);
             _applyPortBtn.Click += (s, e) => ApplyPort();
 
             _themeToggleBtn = CreateFlatButton(
                 _config.Theme == "light" ? "切到深色" : "切到浅色",
-                256,
+                260,
                 42,
-                104,
+                110,
                 32
             );
             _themeToggleBtn.Click += (s, e) => ToggleTheme();
@@ -136,8 +150,8 @@ namespace ChromeAgentBridgeTray
             _configCard.Controls.Add(_themeToggleBtn);
             Controls.Add(_configCard);
 
-            // 3. 操作按钮区卡片
-            _actionCard = CreateCard(pad, 250, cardWidth, 168);
+            // 3. 操作按钮区卡片（4 行 × 2 列，留白充足）
+            _actionCard = CreateCard(pad, 268, cardWidth, 216);
             int halfW = (cardWidth - 48) / 2;
 
             _toggleDaemonBtn = CreateFlatButton("启动守护", 18, 18, halfW, 36);
@@ -157,23 +171,35 @@ namespace ChromeAgentBridgeTray
                 }
             };
 
-            _openExtBtn = CreateFlatButton("打开扩展目录", 18, 66, halfW, 36);
+            _togglePauseBtn = CreateFlatButton("暂停 AI 操控", 18, 66, halfW, 36);
+            _togglePauseBtn.Click += (s, e) =>
+            {
+                _manager.SendControl(_config.Port, "toggle_pause");
+                RefreshStatus();
+            };
+
+            _autoStartBtn = CreateFlatButton("开机自启：关", 18 + halfW + 12, 66, halfW, 36);
+            _autoStartBtn.Click += (s, e) => ToggleAutoStart();
+
+            _openExtBtn = CreateFlatButton("打开扩展目录", 18, 114, halfW, 36);
             _openExtBtn.Click += (s, e) =>
             {
                 System.Diagnostics.Process.Start("explorer.exe", _manager.ExtensionDir);
             };
 
-            _registerShortcutBtn = CreateFlatButton("注册开始菜单", 18 + halfW + 12, 66, halfW, 36);
+            _registerShortcutBtn = CreateFlatButton("注册开始菜单", 18 + halfW + 12, 114, halfW, 36);
             _registerShortcutBtn.Click += (s, e) => RegisterSearchShortcut();
 
-            _hideTrayBtn = CreateFlatButton("隐藏到托盘", 18, 114, halfW, 36);
+            _hideTrayBtn = CreateFlatButton("隐藏到托盘", 18, 162, halfW, 36);
             _hideTrayBtn.Click += (s, e) => Hide();
 
-            _exitAppBtn = CreateFlatButton("退出程序", 18 + halfW + 12, 114, halfW, 36);
+            _exitAppBtn = CreateFlatButton("退出程序", 18 + halfW + 12, 162, halfW, 36);
             _exitAppBtn.Click += (s, e) => _onExitRequested();
 
             _actionCard.Controls.Add(_toggleDaemonBtn);
             _actionCard.Controls.Add(_restartDaemonBtn);
+            _actionCard.Controls.Add(_togglePauseBtn);
+            _actionCard.Controls.Add(_autoStartBtn);
             _actionCard.Controls.Add(_openExtBtn);
             _actionCard.Controls.Add(_registerShortcutBtn);
             _actionCard.Controls.Add(_hideTrayBtn);
@@ -183,10 +209,10 @@ namespace ChromeAgentBridgeTray
             // 4. 底部说明文字
             _hintLabel = new Label
             {
-                Text = "关闭窗口默认隐藏到右下角托盘；可在 Windows 搜索输入 ChromeAgentBridge 唤出",
+                Text = "关闭窗口默认隐藏到系统托盘；可在 Windows 搜索输入 ChromeAgentBridge 唤出",
                 Font = ThemePalette.LabelFont,
                 TextAlign = ContentAlignment.MiddleCenter,
-                Location = new Point(pad, 428),
+                Location = new Point(pad, 496),
                 Size = new Size(cardWidth, 30),
             };
             Controls.Add(_hintLabel);
@@ -261,7 +287,8 @@ namespace ChromeAgentBridgeTray
                         var lbl = child as Label;
                         if (lbl != null)
                         {
-                            lbl.ForeColor = lbl == _portTitleLabel ? _palette.Muted : _palette.Text;
+                            bool isMuted = lbl == _portTitleLabel || lbl == _activeTabLabel;
+                            lbl.ForeColor = isMuted ? _palette.Muted : _palette.Text;
                         }
                     }
                 }
@@ -275,14 +302,36 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 切换深色/浅色主题并立即持久化
+        /// 切换深色/浅色主题并同步下发至 Chrome 扩展与页内 HUD
         /// </summary>
         private void ToggleTheme()
         {
             _config.Theme = _config.Theme == "light" ? "dark" : "light";
             AppConfigStore.Save(_config);
             ApplyTheme();
+            _manager.SendControl(
+                _config.Port,
+                "set_theme",
+                new Dictionary<string, object> { { "theme", _config.Theme } }
+            );
             RefreshStatus();
+        }
+
+        /// <summary>
+        /// 切换开机静默自启开关
+        /// </summary>
+        private void ToggleAutoStart()
+        {
+            try
+            {
+                bool next = !ShortcutHelper.IsAutoStartEnabled();
+                ShortcutHelper.SetAutoStart(next, Application.ExecutablePath);
+                RefreshStatus();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "设置开机自启失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         /// <summary>
@@ -347,28 +396,50 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 查询本地 `/health` 并刷新状态文案与按钮状态
+        /// 查询本地 `/status` 并刷新状态文案、当前网页标题与联动按钮状态
         /// </summary>
         public void RefreshStatus()
         {
-            BridgeHealthStatus health = _manager.QueryHealth(_config.Port);
-            if (!health.Reachable)
+            BridgeHealthStatus status = _manager.QueryFullStatus(_config.Port);
+            if (!status.Reachable)
             {
                 _statusSummaryLabel.Text = string.Format("服务未运行（端口 {0} 空闲）", _config.Port);
                 _statusSummaryLabel.ForeColor = _palette.Muted;
+                _activeTabLabel.Text = "当前网页：未连接";
+                _togglePauseBtn.Enabled = false;
+                _togglePauseBtn.Text = "暂停 AI 操控";
             }
-            else if (health.ExtensionConnected)
+            else if (status.ExtensionConnected)
             {
-                _statusSummaryLabel.Text = string.Format("Chrome 扩展已连接 · 端口 {0} · Peer {1}", _config.Port, health.PeerCount);
-                _statusSummaryLabel.ForeColor = _palette.OkColor;
+                if (status.Paused)
+                {
+                    _statusSummaryLabel.Text = string.Format("已暂停接管 · 端口 {0} · 标签页 {1}", _config.Port, status.TabCount);
+                    _statusSummaryLabel.ForeColor = _palette.WarnColor;
+                    _togglePauseBtn.Text = "恢复 AI 操控";
+                }
+                else
+                {
+                    _statusSummaryLabel.Text = string.Format("已连接 Chrome · 端口 {0} · 标签页 {1}", _config.Port, status.TabCount);
+                    _statusSummaryLabel.ForeColor = _palette.OkColor;
+                    _togglePauseBtn.Text = "暂停 AI 操控";
+                }
+                _togglePauseBtn.Enabled = true;
+                _activeTabLabel.Text = string.IsNullOrWhiteSpace(status.ActiveTabTitle)
+                    ? "当前网页：未知标签页"
+                    : "当前网页：" + status.ActiveTabTitle;
             }
             else
             {
                 _statusSummaryLabel.Text = string.Format("守护运行中（等待扩展连接）· 端口 {0}", _config.Port);
                 _statusSummaryLabel.ForeColor = _palette.WarnColor;
+                _activeTabLabel.Text = "当前网页：等待浏览器扩展连入";
+                _togglePauseBtn.Enabled = false;
+                _togglePauseBtn.Text = "暂停 AI 操控";
             }
 
             _toggleDaemonBtn.Text = _manager.IsManagedDaemonRunning ? "停止守护" : "启动守护";
+            bool autoOn = ShortcutHelper.IsAutoStartEnabled();
+            _autoStartBtn.Text = autoOn ? "开机自启：开" : "开机自启：关";
             _onStateChanged();
         }
 

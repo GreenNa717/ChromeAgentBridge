@@ -123,6 +123,12 @@ body {
   gap: var(--space-sm);
 }
 
+.row-between {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: var(--space-sm);
+}
+
 input[type="text"] {
   flex: 1;
   min-width: 0;

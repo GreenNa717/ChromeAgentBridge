@@ -2,7 +2,7 @@
  * 页面截图与 OffscreenCanvas 裁剪放大模块
  *
  * 负责调用 `chrome.tabs.captureVisibleTab` 截取可见视口，并在需要局部裁剪时
- * 使用 `OffscreenCanvas` 裁剪目标区域与高倍清晰放大输出。
+ * 使用 `OffscreenCanvas` 裁剪目标区域（兼容跨 iframe 偏移）与高倍清晰放大输出。
  */
 
 /**
@@ -69,14 +69,15 @@ async function cropAndScaleDataUrl(dataUrl, clip, dpr, scale, format, quality) {
 }
 
 /**
- * 截取指定标签页的整页视口或局部放大区域
+ * 截取指定标签页的整页视口或局部放大区域（支持跨 iframe 元素裁剪）
  * @param {chrome.tabs.Tab} tab 目标标签页对象
- * @param {Record<string, any>} params 截图参数
- * @param {(tabId: number, msg: any) => Promise<any>} sendToTab 内容脚本通信函数
+ * @param {Record<string, any>} params 截图参数（含解析后的 localUid/frameId）
+ * @param {{ x: number, y: number }} frameOffset 子 frame 相对顶层视口偏移
+ * @param {(tabId: number, msg: any, allowInject?: boolean, frameId?: number) => Promise<any>} sendToTab 内容脚本通信函数
  * @param {() => Record<string, any>} getHudSnapshot HUD 快照获取函数
  * @returns {Promise<Record<string, any>>} 截图结果载荷
  */
-export async function captureTabScreenshot(tab, params, sendToTab, getHudSnapshot) {
+export async function captureTabScreenshot(tab, params, frameOffset, sendToTab, getHudSnapshot) {
   if (!tab.active) {
     await chrome.tabs.update(tab.id, { active: true });
     await new Promise((r) => setTimeout(r, 50));
@@ -86,31 +87,46 @@ export async function captureTabScreenshot(tab, params, sendToTab, getHudSnapsho
   const format = params.format || (hasClip ? "png" : "jpeg");
   const quality = params.quality ?? 85;
   const scale = params.scale ?? (hasClip ? 2 : 1);
+  const targetFrameId = typeof params.frameId === "number" ? params.frameId : 0;
 
   let clipInfo = null;
   if (hasClip) {
-    const rectRes = await sendToTab(tab.id, {
-      type: "dom_action",
-      action: "get_rect",
-      params: {
-        uid: params.uid,
-        selector: params.selector,
-        clip: params.clip,
-        padding: params.padding ?? 8,
+    const rectRes = await sendToTab(
+      tab.id,
+      {
+        type: "dom_action",
+        action: "get_rect",
+        params: {
+          uid: params.uid,
+          selector: params.selector,
+          clip: params.clip,
+          padding: params.padding ?? 8,
+        },
+        hudSnapshot: targetFrameId === 0 ? getHudSnapshot() : undefined,
       },
-      hudSnapshot: getHudSnapshot(),
-    });
+      true,
+      targetFrameId
+    );
     if (rectRes && rectRes.__error) throw new Error(rectRes.__error);
-    clipInfo = rectRes;
+    clipInfo = {
+      ...rectRes,
+      x: Math.max(0, (rectRes.x || 0) + (frameOffset?.x || 0)),
+      y: Math.max(0, (rectRes.y || 0) + (frameOffset?.y || 0)),
+    };
   }
 
   const shouldHideOverlay = params.hideOverlay ?? hasClip;
   if (shouldHideOverlay) {
-    await sendToTab(tab.id, {
-      type: "dom_action",
-      action: "set_overlay_hidden",
-      params: { hidden: true },
-    }).catch(() => {});
+    await sendToTab(
+      tab.id,
+      {
+        type: "dom_action",
+        action: "set_overlay_hidden",
+        params: { hidden: true },
+      },
+      true,
+      0
+    ).catch(() => {});
   }
 
   let rawDataUrl;
@@ -121,11 +137,16 @@ export async function captureTabScreenshot(tab, params, sendToTab, getHudSnapsho
     rawDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, captureOpts);
   } finally {
     if (shouldHideOverlay) {
-      sendToTab(tab.id, {
-        type: "dom_action",
-        action: "set_overlay_hidden",
-        params: { hidden: false },
-      }).catch(() => {});
+      sendToTab(
+        tab.id,
+        {
+          type: "dom_action",
+          action: "set_overlay_hidden",
+          params: { hidden: false },
+        },
+        false,
+        0
+      ).catch(() => {});
     }
   }
 

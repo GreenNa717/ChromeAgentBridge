@@ -1,16 +1,32 @@
 /**
- * 扩展持久化存储与状态管理模块
+ * 扩展持久化存储与安全边界状态管理模块
  *
  * 职责说明：
- * 1. 集中维护运行期状态对象 `runtimeState`（连接状态、暂停控制、HUD 配置、主题、动作日志）。
+ * 1. 集中维护运行期状态对象 `runtimeState`（连接状态、暂停控制、HUD 配置、主题、保护域名与日志）。
  * 2. 封装 `chrome.storage.local` 的加载与防抖写入，避免动作热路径阻塞磁盘 I/O。
- * 3. 同步更新扩展图标徽标与当前活跃标签页的 HUD 状态快照。
+ * 3. 提供受保护域名匹配与高风险动作检测，并在用户点击继续后记录当前会话放行。
  */
 
 /** 默认本地 WebSocket 服务地址 */
 export const DEFAULT_WS_URL = "ws://127.0.0.1:18923";
 /** 保留的最大动作日志条数 */
 export const MAX_ACTION_LOGS = 15;
+
+/** 触发高风险保护的关键词列表（支付、转账、账号注销或永久删除） */
+const HIGH_RISK_KEYWORDS = [
+  "立即支付",
+  "确认付款",
+  "支付订单",
+  "提交订单",
+  "确认转账",
+  "注销账号",
+  "删除账号",
+  "永久删除",
+  "pay now",
+  "confirm payment",
+  "place order",
+  "delete account",
+];
 
 /** 扩展运行期内存状态对象 */
 export const runtimeState = {
@@ -25,7 +41,12 @@ export const runtimeState = {
   hudMessage: "等待连接本地 MCP 服务...",
   lastControlledTabId: null,
   actionLog: [],
+  protectedDomains: [],
+  guardSensitiveActions: true,
 };
+
+/** 已获用户手动点「继续」放行的 tabId -> hostname 映射，避免同一受保护站点重复弹窗死循环 */
+const approvedProtectedTabs = new Map();
 
 /** 防抖持久化定时器句柄 */
 let persistTimer = null;
@@ -42,6 +63,104 @@ export function isInjectableUrl(url) {
     url.startsWith("https://") ||
     url.startsWith("file://")
   );
+}
+
+/**
+ * 解析逗号或换行分隔的域名规则文本为规范化小写数组
+ * @param {string} rawText 原始输入文本
+ * @returns {string[]} 去重后的域名规则列表
+ */
+export function parseDomainRules(rawText) {
+  if (typeof rawText !== "string") return [];
+  const items = rawText
+    .split(/[\n,，;\s]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return Array.from(new Set(items));
+}
+
+/**
+ * 提取 URL 的小写主机名
+ * @param {string | undefined} url 页面 URL
+ * @returns {string} 主机名（如 `example.com`），非网络 URL 返回空串
+ */
+export function extractHostname(url) {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    return (parsed.hostname || "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 判断当前标签页是否命中用户配置的受保护域名规则
+ * @param {string | undefined} url 标签页 URL
+ * @returns {string | null} 命中的规则文本，未命中返回 null
+ */
+export function findMatchedProtectedDomain(url) {
+  const host = extractHostname(url);
+  if (!host || runtimeState.protectedDomains.length === 0) return null;
+  for (const rule of runtimeState.protectedDomains) {
+    if (host === rule || host.endsWith(`.${rule}`) || host.includes(rule)) {
+      return rule;
+    }
+  }
+  return null;
+}
+
+/**
+ * 判断某次动作目标是否属于高风险支付或不可逆操作
+ * @param {string} action 动作名
+ * @param {Record<string, any>} params 动作参数
+ * @returns {string | null} 命中的风险关键词，未命中返回 null
+ */
+export function findSensitiveActionKeyword(action, params) {
+  if (!runtimeState.guardSensitiveActions) return null;
+  if (action !== "click" && action !== "double_click" && action !== "press_key") return null;
+  const hay = `${params?.label || ""} ${params?.selector || ""}`.toLowerCase();
+  if (!hay.trim()) return null;
+  for (const kw of HIGH_RISK_KEYWORDS) {
+    if (hay.includes(kw)) return kw;
+  }
+  return null;
+}
+
+/**
+ * 当用户在 HUD、弹窗或托盘中主动点击「继续」恢复操控时，放行当前受控标签页的当前域名
+ * @returns {Promise<void>}
+ */
+export async function approveCurrentTabAfterResume() {
+  if (typeof runtimeState.lastControlledTabId !== "number") return;
+  try {
+    const tab = await chrome.tabs.get(runtimeState.lastControlledTabId);
+    const host = extractHostname(tab?.url);
+    if (host) {
+      approvedProtectedTabs.set(tab.id, host);
+    }
+  } catch {
+    // 忽略标签页已关闭的异常
+  }
+}
+
+/**
+ * 清除所有已记录的受保护域名放行状态（在再次手动暂停时调用）
+ */
+export function clearApprovedProtectedTabs() {
+  approvedProtectedTabs.clear();
+}
+
+/**
+ * 检查某个标签页是否已被用户手动放行过
+ * @param {number} tabId 标签页 ID
+ * @param {string | undefined} url 当前 URL
+ * @returns {boolean} 是否已放行当前域名
+ */
+export function isProtectedTabApproved(tabId, url) {
+  const host = extractHostname(url);
+  if (!host) return false;
+  return approvedProtectedTabs.get(tabId) === host;
 }
 
 /**
@@ -85,6 +204,8 @@ export function getHudSnapshot() {
     hudState: runtimeState.hudState,
     hudMessage: runtimeState.hudMessage,
     actionLog: runtimeState.actionLog,
+    protectedDomains: runtimeState.protectedDomains,
+    guardSensitiveActions: runtimeState.guardSensitiveActions,
   };
 }
 
@@ -106,7 +227,7 @@ export async function syncExtensionBadge() {
 }
 
 /**
- * 将最新 HUD 状态推送到所有活跃可注入标签页
+ * 将最新 HUD 状态推送到所有活跃标签页的顶层窗口
  * @returns {Promise<void>}
  */
 export async function broadcastHudToActiveTabs() {
@@ -116,10 +237,14 @@ export async function broadcastHudToActiveTabs() {
     for (const tab of tabs) {
       if (tab.id && isInjectableUrl(tab.url)) {
         chrome.tabs
-          .sendMessage(tab.id, {
-            type: "hud_state",
-            payload: snapshot,
-          })
+          .sendMessage(
+            tab.id,
+            {
+              type: "hud_state",
+              payload: snapshot,
+            },
+            { frameId: 0 }
+          )
           .catch(() => {});
       }
     }
@@ -142,6 +267,8 @@ export async function loadInitialState() {
     "hudAccent",
     "actionLog",
     "lastControlledTabId",
+    "protectedDomains",
+    "guardSensitiveActions",
   ]);
   if (typeof stored.wsUrl === "string" && stored.wsUrl.trim()) {
     runtimeState.wsUrl = stored.wsUrl.trim();
@@ -167,6 +294,14 @@ export async function loadInitialState() {
   if (typeof stored.lastControlledTabId === "number") {
     runtimeState.lastControlledTabId = stored.lastControlledTabId;
   }
+  if (Array.isArray(stored.protectedDomains)) {
+    runtimeState.protectedDomains = stored.protectedDomains
+      .map((s) => String(s).trim().toLowerCase())
+      .filter(Boolean);
+  }
+  if (typeof stored.guardSensitiveActions === "boolean") {
+    runtimeState.guardSensitiveActions = stored.guardSensitiveActions;
+  }
   await syncExtensionBadge();
 }
 
@@ -191,6 +326,8 @@ export async function persistAndBroadcastState() {
     hudMessage: runtimeState.hudMessage,
     lastControlledTabId: runtimeState.lastControlledTabId,
     actionLog: runtimeState.actionLog,
+    protectedDomains: runtimeState.protectedDomains,
+    guardSensitiveActions: runtimeState.guardSensitiveActions,
   });
   await syncExtensionBadge();
   await broadcastHudToActiveTabs();

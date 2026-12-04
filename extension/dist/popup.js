@@ -15,9 +15,13 @@
       this.testHudBtn = document.getElementById("testHudBtn");
       this.clearLogsBtn = document.getElementById("clearLogsBtn");
       this.customAccentInput = document.getElementById("customAccentInput");
+      this.protectedDomainsInput = document.getElementById("protectedDomainsInput");
+      this.guardToggleBtn = document.getElementById("guardToggleBtn");
+      this.saveProtectionBtn = document.getElementById("saveProtectionBtn");
       this.dockButtons = Array.from(document.querySelectorAll("[data-dock]"));
       this.themeButtons = Array.from(document.querySelectorAll("[data-theme-choice]"));
       this.accentSwatches = Array.from(document.querySelectorAll("[data-accent]"));
+      this.guardEnabled = true;
       this.bindEvents();
     }
     /**
@@ -62,6 +66,12 @@
       for (const btn of this.dockButtons) {
         btn.classList.toggle("active-choice", btn.dataset.dock === activeDock);
       }
+      if (document.activeElement !== this.protectedDomainsInput && Array.isArray(state.protectedDomains)) {
+        this.protectedDomainsInput.value = state.protectedDomains.join(", ");
+      }
+      this.guardEnabled = state.guardSensitiveActions !== false;
+      this.guardToggleBtn.textContent = this.guardEnabled ? "\u9AD8\u98CE\u9669\u786E\u8BA4\uFF1A\u5DF2\u5F00\u542F" : "\u9AD8\u98CE\u9669\u786E\u8BA4\uFF1A\u5DF2\u5173\u95ED";
+      this.guardToggleBtn.className = this.guardEnabled ? "good" : "";
     }
     /**
      * 注册按钮点击与存储变化监听器
@@ -95,6 +105,28 @@
         chrome.runtime.sendMessage(
           { type: "hud_set_theme", accent: this.customAccentInput.value },
           (s) => this.render(s)
+        );
+      });
+      this.guardToggleBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage(
+          {
+            type: "popup_update_protection",
+            guardSensitiveActions: !this.guardEnabled
+          },
+          (s) => this.render(s)
+        );
+      });
+      this.saveProtectionBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage(
+          {
+            type: "popup_update_protection",
+            domainsText: this.protectedDomainsInput.value,
+            guardSensitiveActions: this.guardEnabled
+          },
+          (s) => {
+            this.render(s);
+            this.statusMsgEl.textContent = "\u5DF2\u4FDD\u5B58\u4FDD\u62A4\u57DF\u540D\u89C4\u5219";
+          }
         );
       });
       this.saveWsBtn.addEventListener("click", () => {

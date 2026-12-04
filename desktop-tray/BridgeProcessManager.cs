@@ -9,7 +9,7 @@ using System.Web.Script.Serialization;
 namespace ChromeAgentBridgeTray
 {
     /// <summary>
-    /// 本机桥接服务健康状态数据结构。
+    /// 本机桥接服务与扩展实时联动状态数据结构。
     /// </summary>
     public sealed class BridgeHealthStatus
     {
@@ -23,15 +23,21 @@ namespace ChromeAgentBridgeTray
         public int PeerCount { get; set; }
         /// <summary>是否为当前托盘进程托管拉起的守护子进程</summary>
         public bool ManagedProcessRunning { get; set; }
+        /// <summary>Chrome 扩展当前是否处于暂停接管状态</summary>
+        public bool Paused { get; set; }
+        /// <summary>当前活跃标签页数量</summary>
+        public int TabCount { get; set; }
+        /// <summary>当前活跃标签页标题</summary>
+        public string ActiveTabTitle { get; set; }
     }
 
     /// <summary>
-    /// Node 桥接守护进程与健康探测管理器。
+    /// Node 桥接守护进程、状态查询与扩展联动控制管理器。
     ///
     /// 职责说明：
     /// 1. 自动定位仓库根目录、`mcp-server/index.js` 与本机 `node.exe`。
-    /// 2. 以无黑框子进程形式启动/重启/停止 `--daemon` 守护模式，不占用多余内存。
-    /// 3. 透过 `http://127.0.0.1:<port>/health` 在毫秒级获取真实桥接状态。
+    /// 2. 以无黑框子进程形式启动/重启/停止 `--daemon` 守护模式，保持极低内存占用。
+    /// 3. 透过本地 `/health`、`/status` 和 `/control` 接口实时查询并联动操控扩展。
     /// </summary>
     public sealed class BridgeProcessManager : IDisposable
     {
@@ -186,11 +192,71 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 探测本机 `/health` 接口获取当前桥接状态
+        /// 探测本机 `/health` 接口获取基础连通性（极低开销，用于周期轮询）
         /// </summary>
         /// <param name="port">监听端口</param>
         /// <returns>健康状态对象</returns>
         public BridgeHealthStatus QueryHealth(int port)
+        {
+            return QueryEndpoint(port, "/health", 450);
+        }
+
+        /// <summary>
+        /// 探测本机 `/status` 接口获取扩展暂停状态、标签页数量与当前活跃网页标题
+        /// </summary>
+        /// <param name="port">监听端口</param>
+        /// <returns>完整状态对象</returns>
+        public BridgeHealthStatus QueryFullStatus(int port)
+        {
+            return QueryEndpoint(port, "/status", 1200);
+        }
+
+        /// <summary>
+        /// 向本地 Hub 发送扩展联动控制指令（如 `toggle_pause`、`set_theme`）
+        /// </summary>
+        /// <param name="port">监听端口</param>
+        /// <param name="action">控制动作名</param>
+        /// <param name="extraParams">附加参数字典</param>
+        /// <returns>是否执行成功</returns>
+        public bool SendControl(int port, string action, Dictionary<string, object> extraParams = null)
+        {
+            try
+            {
+                var payload = new Dictionary<string, object>
+                {
+                    { "action", action },
+                    { "params", extraParams ?? new Dictionary<string, object>() },
+                };
+                var serializer = new JavaScriptSerializer();
+                byte[] bytes = Encoding.UTF8.GetBytes(serializer.Serialize(payload));
+
+                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/control");
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.ContentLength = bytes.Length;
+                req.Timeout = 1500;
+                req.ReadWriteTimeout = 1500;
+                req.Proxy = null;
+
+                using (Stream reqStream = req.GetRequestStream())
+                {
+                    reqStream.Write(bytes, 0, bytes.Length);
+                }
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    return resp.StatusCode == HttpStatusCode.OK;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 请求本地 GET 状态端点并解析为 `BridgeHealthStatus`
+        /// </summary>
+        private BridgeHealthStatus QueryEndpoint(int port, string path, int timeoutMs)
         {
             var status = new BridgeHealthStatus
             {
@@ -199,14 +265,17 @@ namespace ChromeAgentBridgeTray
                 ExtensionConnected = false,
                 PeerCount = 0,
                 ManagedProcessRunning = IsManagedDaemonRunning,
+                Paused = false,
+                TabCount = 0,
+                ActiveTabTitle = string.Empty,
             };
 
             try
             {
-                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/health");
+                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + path);
                 req.Method = "GET";
-                req.Timeout = 450;
-                req.ReadWriteTimeout = 450;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
                 req.Proxy = null;
 
                 using (var resp = (HttpWebResponse)req.GetResponse())
@@ -230,17 +299,35 @@ namespace ChromeAgentBridgeTray
                         {
                             status.ExtensionConnected = (bool)val;
                         }
+                        if (map.TryGetValue("paused", out val) && val is bool)
+                        {
+                            status.Paused = (bool)val;
+                        }
                         if (map.TryGetValue("peerCount", out val) && val != null)
                         {
                             int cnt;
                             if (int.TryParse(val.ToString(), out cnt)) status.PeerCount = cnt;
+                        }
+                        if (map.TryGetValue("tabCount", out val) && val != null)
+                        {
+                            int tabs;
+                            if (int.TryParse(val.ToString(), out tabs)) status.TabCount = tabs;
+                        }
+                        if (map.TryGetValue("activeTab", out val) && val is Dictionary<string, object>)
+                        {
+                            var tabMap = (Dictionary<string, object>)val;
+                            object titleObj;
+                            if (tabMap.TryGetValue("title", out titleObj) && titleObj != null)
+                            {
+                                status.ActiveTabTitle = titleObj.ToString();
+                            }
                         }
                     }
                 }
             }
             catch
             {
-                // 端口未监听时返回 offline
+                // 端口未监听或超时时回退 offline
             }
 
             return status;

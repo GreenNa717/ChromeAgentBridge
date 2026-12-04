@@ -8,7 +8,7 @@ namespace ChromeAgentBridgeTray
 {
     /// <summary>
     /// Windows 系统托盘应用上下文控制器。
-    /// 管理托盘图标状态切换、右键上下文菜单、主窗口唤出以及全局单实例激活监听。
+    /// 管理托盘图标状态切换、右键上下文菜单（含暂停接管/开机自启）、主窗口唤出以及单实例唤醒。
     /// </summary>
     public sealed class TrayAppContext : ApplicationContext
     {
@@ -20,7 +20,11 @@ namespace ChromeAgentBridgeTray
         private readonly EventWaitHandle _activateEvent;
         private RegisteredWaitHandle _activateWaitHandle;
 
+        private ToolStripMenuItem _pauseMenuItem;
+        private ToolStripMenuItem _autoStartMenuItem;
+
         private Icon _iconConnected;
+        private Icon _iconPaused;
         private Icon _iconRunning;
         private Icon _iconOffline;
         private int _lastIconState = -1;
@@ -36,7 +40,6 @@ namespace ChromeAgentBridgeTray
             _config = AppConfigStore.Load();
             _manager = new BridgeProcessManager(Application.ExecutablePath);
 
-            // 首次启动自动确保开始菜单快捷方式存在，以便 Windows 搜索找到
             if (!_config.ShortcutRegistered || !ShortcutHelper.IsShortcutRegistered())
             {
                 try
@@ -64,6 +67,7 @@ namespace ChromeAgentBridgeTray
             }
 
             _iconConnected = BuildStatusIcon(Color.FromArgb(22, 163, 74));
+            _iconPaused = BuildStatusIcon(Color.FromArgb(217, 119, 6));
             _iconRunning = BuildStatusIcon(Color.FromArgb(37, 99, 235));
             _iconOffline = BuildStatusIcon(Color.FromArgb(100, 116, 139));
 
@@ -133,12 +137,38 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 构建托盘右键菜单（打开面板、重启守护、隐藏/显示、退出）
+        /// 构建托盘右键菜单（打开面板、暂停/恢复、开机自启、重启守护、隐藏/退出）
         /// </summary>
         private ContextMenuStrip BuildTrayMenu()
         {
             var menu = new ContextMenuStrip();
             menu.Items.Add("打开控制面板", null, (s, e) => ShowMainWindow());
+
+            _pauseMenuItem = new ToolStripMenuItem("暂停 / 恢复 AI 操控", null, (s, e) =>
+            {
+                _manager.SendControl(_config.Port, "toggle_pause");
+                UpdateTrayIconStatus();
+                if (_mainForm.Visible) _mainForm.RefreshStatus();
+            });
+            menu.Items.Add(_pauseMenuItem);
+
+            _autoStartMenuItem = new ToolStripMenuItem("开机静默自启", null, (s, e) =>
+            {
+                try
+                {
+                    bool next = !ShortcutHelper.IsAutoStartEnabled();
+                    ShortcutHelper.SetAutoStart(next, Application.ExecutablePath);
+                    UpdateAutoStartMenuCheck();
+                    if (_mainForm.Visible) _mainForm.RefreshStatus();
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(ex.Message, "设置失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            });
+            menu.Items.Add(_autoStartMenuItem);
+            UpdateAutoStartMenuCheck();
+
             menu.Items.Add("重启本地桥接服务", null, (s, e) =>
             {
                 try
@@ -162,6 +192,17 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
+        /// 同步托盘右键菜单里「开机自启」勾选状态
+        /// </summary>
+        private void UpdateAutoStartMenuCheck()
+        {
+            if (_autoStartMenuItem != null)
+            {
+                _autoStartMenuItem.Checked = ShortcutHelper.IsAutoStartEnabled();
+            }
+        }
+
+        /// <summary>
         /// 显示并前置主控制窗口
         /// </summary>
         private void ShowMainWindow()
@@ -179,16 +220,34 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 依据当前本地 `/health` 结果更新托盘图标与悬停提示
+        /// 依据当前本地 `/status` 结果更新托盘图标、暂停勾选和悬停提示
         /// </summary>
         private void UpdateTrayIconStatus()
         {
-            BridgeHealthStatus health = _manager.QueryHealth(_config.Port);
-            int nextState = !health.Reachable ? 0 : (health.ExtensionConnected ? 2 : 1);
+            BridgeHealthStatus status = _manager.QueryFullStatus(_config.Port);
+            UpdateAutoStartMenuCheck();
+
+            int nextState;
+            if (!status.Reachable) nextState = 0;
+            else if (!status.ExtensionConnected) nextState = 1;
+            else if (status.Paused) nextState = 3;
+            else nextState = 2;
+
+            if (_pauseMenuItem != null)
+            {
+                _pauseMenuItem.Enabled = status.Reachable && status.ExtensionConnected;
+                _pauseMenuItem.Text = status.Paused ? "恢复 AI 操控" : "暂停 AI 操控";
+            }
+
             if (nextState != _lastIconState)
             {
                 _lastIconState = nextState;
-                if (nextState == 2)
+                if (nextState == 3)
+                {
+                    _notifyIcon.Icon = _iconPaused;
+                    _notifyIcon.Text = "ChromeAgentBridge（已暂停接管）";
+                }
+                else if (nextState == 2)
                 {
                     _notifyIcon.Icon = _iconConnected;
                     _notifyIcon.Text = "ChromeAgentBridge（已连接 Chrome）";

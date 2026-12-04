@@ -1,6 +1,20 @@
 // extension/src/storage/state-store.js
 var DEFAULT_WS_URL = "ws://127.0.0.1:18923";
 var MAX_ACTION_LOGS = 15;
+var HIGH_RISK_KEYWORDS = [
+  "\u7ACB\u5373\u652F\u4ED8",
+  "\u786E\u8BA4\u4ED8\u6B3E",
+  "\u652F\u4ED8\u8BA2\u5355",
+  "\u63D0\u4EA4\u8BA2\u5355",
+  "\u786E\u8BA4\u8F6C\u8D26",
+  "\u6CE8\u9500\u8D26\u53F7",
+  "\u5220\u9664\u8D26\u53F7",
+  "\u6C38\u4E45\u5220\u9664",
+  "pay now",
+  "confirm payment",
+  "place order",
+  "delete account"
+];
 var runtimeState = {
   wsUrl: DEFAULT_WS_URL,
   connected: false,
@@ -12,12 +26,68 @@ var runtimeState = {
   hudState: "idle",
   hudMessage: "\u7B49\u5F85\u8FDE\u63A5\u672C\u5730 MCP \u670D\u52A1...",
   lastControlledTabId: null,
-  actionLog: []
+  actionLog: [],
+  protectedDomains: [],
+  guardSensitiveActions: true
 };
+var approvedProtectedTabs = /* @__PURE__ */ new Map();
 var persistTimer = null;
 function isInjectableUrl(url) {
   if (!url) return false;
   return url.startsWith("http://") || url.startsWith("https://") || url.startsWith("file://");
+}
+function parseDomainRules(rawText) {
+  if (typeof rawText !== "string") return [];
+  const items = rawText.split(/[\n,，;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  return Array.from(new Set(items));
+}
+function extractHostname(url) {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    return (parsed.hostname || "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
+function findMatchedProtectedDomain(url) {
+  const host = extractHostname(url);
+  if (!host || runtimeState.protectedDomains.length === 0) return null;
+  for (const rule of runtimeState.protectedDomains) {
+    if (host === rule || host.endsWith(`.${rule}`) || host.includes(rule)) {
+      return rule;
+    }
+  }
+  return null;
+}
+function findSensitiveActionKeyword(action, params) {
+  if (!runtimeState.guardSensitiveActions) return null;
+  if (action !== "click" && action !== "double_click" && action !== "press_key") return null;
+  const hay = `${params?.label || ""} ${params?.selector || ""}`.toLowerCase();
+  if (!hay.trim()) return null;
+  for (const kw of HIGH_RISK_KEYWORDS) {
+    if (hay.includes(kw)) return kw;
+  }
+  return null;
+}
+async function approveCurrentTabAfterResume() {
+  if (typeof runtimeState.lastControlledTabId !== "number") return;
+  try {
+    const tab = await chrome.tabs.get(runtimeState.lastControlledTabId);
+    const host = extractHostname(tab?.url);
+    if (host) {
+      approvedProtectedTabs.set(tab.id, host);
+    }
+  } catch {
+  }
+}
+function clearApprovedProtectedTabs() {
+  approvedProtectedTabs.clear();
+}
+function isProtectedTabApproved(tabId, url) {
+  const host = extractHostname(url);
+  if (!host) return false;
+  return approvedProtectedTabs.get(tabId) === host;
 }
 function nowTimeStr() {
   return (/* @__PURE__ */ new Date()).toTimeString().slice(0, 8);
@@ -44,7 +114,9 @@ function getHudSnapshot() {
     hudAccent: runtimeState.hudAccent,
     hudState: runtimeState.hudState,
     hudMessage: runtimeState.hudMessage,
-    actionLog: runtimeState.actionLog
+    actionLog: runtimeState.actionLog,
+    protectedDomains: runtimeState.protectedDomains,
+    guardSensitiveActions: runtimeState.guardSensitiveActions
   };
 }
 async function syncExtensionBadge() {
@@ -65,10 +137,14 @@ async function broadcastHudToActiveTabs() {
     const snapshot = getHudSnapshot();
     for (const tab of tabs) {
       if (tab.id && isInjectableUrl(tab.url)) {
-        chrome.tabs.sendMessage(tab.id, {
-          type: "hud_state",
-          payload: snapshot
-        }).catch(() => {
+        chrome.tabs.sendMessage(
+          tab.id,
+          {
+            type: "hud_state",
+            payload: snapshot
+          },
+          { frameId: 0 }
+        ).catch(() => {
         });
       }
     }
@@ -84,7 +160,9 @@ async function loadInitialState() {
     "hudTheme",
     "hudAccent",
     "actionLog",
-    "lastControlledTabId"
+    "lastControlledTabId",
+    "protectedDomains",
+    "guardSensitiveActions"
   ]);
   if (typeof stored.wsUrl === "string" && stored.wsUrl.trim()) {
     runtimeState.wsUrl = stored.wsUrl.trim();
@@ -110,6 +188,12 @@ async function loadInitialState() {
   if (typeof stored.lastControlledTabId === "number") {
     runtimeState.lastControlledTabId = stored.lastControlledTabId;
   }
+  if (Array.isArray(stored.protectedDomains)) {
+    runtimeState.protectedDomains = stored.protectedDomains.map((s) => String(s).trim().toLowerCase()).filter(Boolean);
+  }
+  if (typeof stored.guardSensitiveActions === "boolean") {
+    runtimeState.guardSensitiveActions = stored.guardSensitiveActions;
+  }
   await syncExtensionBadge();
 }
 async function persistAndBroadcastState() {
@@ -128,7 +212,9 @@ async function persistAndBroadcastState() {
     hudState: runtimeState.hudState,
     hudMessage: runtimeState.hudMessage,
     lastControlledTabId: runtimeState.lastControlledTabId,
-    actionLog: runtimeState.actionLog
+    actionLog: runtimeState.actionLog,
+    protectedDomains: runtimeState.protectedDomains,
+    guardSensitiveActions: runtimeState.guardSensitiveActions
   });
   await syncExtensionBadge();
   await broadcastHudToActiveTabs();
@@ -144,31 +230,62 @@ function schedulePersistAndBroadcast(delayMs = 80) {
 
 // extension/src/background/cdp-input.js
 var attachedTabs = /* @__PURE__ */ new Set();
+var pageEnabledTabs = /* @__PURE__ */ new Set();
+var pendingDialogs = /* @__PURE__ */ new Map();
 function initDebuggerLifecycleListeners() {
   chrome.debugger.onDetach.addListener((source) => {
     if (typeof source?.tabId === "number") {
       attachedTabs.delete(source.tabId);
+      pageEnabledTabs.delete(source.tabId);
+      pendingDialogs.delete(source.tabId);
+    }
+  });
+  chrome.debugger.onEvent.addListener((source, method, params) => {
+    const tabId = source?.tabId;
+    if (typeof tabId !== "number") return;
+    if (method === "Page.javascriptDialogOpening") {
+      pendingDialogs.set(tabId, {
+        url: params?.url || "",
+        message: params?.message || "",
+        type: params?.type || "alert",
+        defaultPrompt: params?.defaultPrompt || "",
+        hasBrowserHandler: Boolean(params?.hasBrowserHandler),
+        openedAt: Date.now()
+      });
+    } else if (method === "Page.javascriptDialogClosed") {
+      pendingDialogs.delete(tabId);
     }
   });
   chrome.tabs.onRemoved.addListener((tabId) => {
     attachedTabs.delete(tabId);
+    pageEnabledTabs.delete(tabId);
+    pendingDialogs.delete(tabId);
   });
 }
 function getAttachedTabIds() {
   return Array.from(attachedTabs);
 }
-async function ensureDebugger(tabId) {
-  if (attachedTabs.has(tabId)) return;
-  try {
-    await chrome.debugger.attach({ tabId }, "1.3");
-    attachedTabs.add(tabId);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("Already attached") || msg.includes("Another debugger")) {
+function getPendingDialog(tabId) {
+  return pendingDialogs.get(tabId) || null;
+}
+async function ensureDebugger(tabId, enablePage = true) {
+  if (!attachedTabs.has(tabId)) {
+    try {
+      await chrome.debugger.attach({ tabId }, "1.3");
       attachedTabs.add(tabId);
-      return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("Already attached") || msg.includes("Another debugger")) {
+        attachedTabs.add(tabId);
+      } else {
+        throw err;
+      }
     }
-    throw err;
+  }
+  if (enablePage && !pageEnabledTabs.has(tabId)) {
+    await chrome.debugger.sendCommand({ tabId }, "Page.enable").catch(() => {
+    });
+    pageEnabledTabs.add(tabId);
   }
 }
 async function detachDebugger(tabId) {
@@ -177,8 +294,126 @@ async function detachDebugger(tabId) {
     await chrome.debugger.detach({ tabId });
   } finally {
     attachedTabs.delete(tabId);
+    pageEnabledTabs.delete(tabId);
+    pendingDialogs.delete(tabId);
   }
   return true;
+}
+async function handleDialogAction(tabId, params) {
+  const op = params.action || "status";
+  if (op === "status") {
+    await ensureDebugger(tabId, true).catch(() => {
+    });
+    const dlg = pendingDialogs.get(tabId) || null;
+    return {
+      tabId,
+      open: Boolean(dlg),
+      dialog: dlg
+    };
+  }
+  await ensureDebugger(tabId, true);
+  const accept = op === "accept";
+  const cmdParams = { accept };
+  if (accept && typeof params.promptText === "string") {
+    cmdParams.promptText = params.promptText;
+  }
+  const prevDialog = pendingDialogs.get(tabId) || null;
+  await chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", cmdParams);
+  pendingDialogs.delete(tabId);
+  return {
+    tabId,
+    handled: true,
+    action: op,
+    previousDialog: prevDialog
+  };
+}
+function findTaggedDomNode(node, attrName, attrValue) {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node.attributes)) {
+    for (let i = 0; i < node.attributes.length; i += 2) {
+      if (node.attributes[i] === attrName && node.attributes[i + 1] === attrValue) {
+        return node;
+      }
+    }
+  }
+  if (node.contentDocument) {
+    const hit = findTaggedDomNode(node.contentDocument, attrName, attrValue);
+    if (hit) return hit;
+  }
+  if (Array.isArray(node.shadowRoots)) {
+    for (const sr of node.shadowRoots) {
+      const hit = findTaggedDomNode(sr, attrName, attrValue);
+      if (hit) return hit;
+    }
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      const hit = findTaggedDomNode(child, attrName, attrValue);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+async function handleSetInputFiles(tabId, frameId, params, sendToTab, getHudSnapshot2) {
+  const files = Array.isArray(params.files) ? params.files.filter((f) => typeof f === "string" && f.trim()) : [];
+  if (files.length === 0) {
+    throw new Error("Provide at least one local file path in files.");
+  }
+  const tagged = await sendToTab(
+    tabId,
+    {
+      type: "dom_action",
+      action: "tag_file_input",
+      params: {
+        uid: params.uid,
+        selector: params.selector,
+        label: params.label
+      },
+      hudSnapshot: frameId === 0 ? getHudSnapshot2() : void 0
+    },
+    true,
+    frameId
+  );
+  if (tagged && tagged.__error) {
+    throw new Error(tagged.__error);
+  }
+  try {
+    await ensureDebugger(tabId, false);
+    await chrome.debugger.sendCommand({ tabId }, "DOM.enable");
+    const docRes = await chrome.debugger.sendCommand({ tabId }, "DOM.getDocument", {
+      depth: -1,
+      pierce: true
+    });
+    const node = findTaggedDomNode(docRes?.root, "data-agy-file-id", tagged.token);
+    if (!node || !node.backendNodeId) {
+      throw new Error("Unable to locate target <input type='file'> node via CDP.");
+    }
+    await chrome.debugger.sendCommand({ tabId }, "DOM.setFileInputFiles", {
+      files: tagged.multiple ? files : [files[0]],
+      backendNodeId: node.backendNodeId
+    });
+  } finally {
+    await sendToTab(
+      tabId,
+      {
+        type: "dom_action",
+        action: "clear_file_input_tag",
+        params: { token: tagged.token }
+      },
+      false,
+      frameId
+    ).catch(() => {
+    });
+  }
+  return {
+    uploaded: true,
+    tabId,
+    frameId,
+    label: tagged.label,
+    multiple: tagged.multiple,
+    fileCount: tagged.multiple ? files.length : 1,
+    files: tagged.multiple ? files : [files[0]]
+  };
 }
 function modifiersToBitmask(modifiers = []) {
   let mask = 0;
@@ -223,37 +458,44 @@ function mapCdpKey(key) {
   }
   return { key, code: key, vk: 0 };
 }
-async function handleTrustedMouseClick(tabId, params, isDbl, sendToTab, getHudSnapshot2) {
-  const prep = await sendToTab(tabId, {
-    type: "dom_action",
-    action: "prepare_click",
-    params: { ...params, doubleClick: isDbl },
-    hudSnapshot: getHudSnapshot2()
-  });
+async function handleTrustedMouseClick(tabId, frameId, frameOffset, params, isDbl, sendToTab, getHudSnapshot2) {
+  const prep = await sendToTab(
+    tabId,
+    {
+      type: "dom_action",
+      action: "prepare_click",
+      params: { ...params, doubleClick: isDbl },
+      hudSnapshot: frameId === 0 ? getHudSnapshot2() : void 0
+    },
+    true,
+    frameId
+  );
   if (prep && prep.__error) throw new Error(prep.__error);
+  const absX = prep.cx + (frameOffset?.x || 0);
+  const absY = prep.cy + (frameOffset?.y || 0);
   const count = isDbl ? 2 : Math.max(1, Math.min(3, params.clickCount || 1));
   const button = params.button || "left";
   const modifiers = modifiersToBitmask(params.modifiers);
   await ensureDebugger(tabId);
   await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
     type: "mouseMoved",
-    x: prep.cx,
-    y: prep.cy,
+    x: absX,
+    y: absY,
     modifiers
   });
   for (let i = 1; i <= count; i += 1) {
     await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
       type: "mousePressed",
-      x: prep.cx,
-      y: prep.cy,
+      x: absX,
+      y: absY,
       button,
       clickCount: i,
       modifiers
     });
     await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
       type: "mouseReleased",
-      x: prep.cx,
-      y: prep.cy,
+      x: absX,
+      y: absY,
       button,
       clickCount: i,
       modifiers
@@ -267,39 +509,50 @@ async function handleTrustedMouseClick(tabId, params, isDbl, sendToTab, getHudSn
     button,
     label: prep.label,
     tag: prep.tag,
-    clientX: Math.round(prep.cx * 100) / 100,
-    clientY: Math.round(prep.cy * 100) / 100
+    clientX: Math.round(absX * 100) / 100,
+    clientY: Math.round(absY * 100) / 100
   };
 }
-async function handleTrustedDrag(tabId, params, sendToTab, getHudSnapshot2) {
-  const prep = await sendToTab(tabId, {
-    type: "dom_action",
-    action: "prepare_drag",
-    params,
-    hudSnapshot: getHudSnapshot2()
-  });
+async function handleTrustedDrag(tabId, frameId, frameOffset, params, sendToTab, getHudSnapshot2) {
+  const prep = await sendToTab(
+    tabId,
+    {
+      type: "dom_action",
+      action: "prepare_drag",
+      params,
+      hudSnapshot: frameId === 0 ? getHudSnapshot2() : void 0
+    },
+    true,
+    frameId
+  );
   if (prep && prep.__error) throw new Error(prep.__error);
+  const ox = frameOffset?.x || 0;
+  const oy = frameOffset?.y || 0;
+  const sx = prep.sx + ox;
+  const sy = prep.sy + oy;
+  const tx = prep.tx + ox;
+  const ty = prep.ty + oy;
   const steps = Math.max(2, Math.min(60, params.steps ?? 10));
   const durationMs = Math.max(40, Math.min(3e3, params.durationMs ?? 140));
   const stepDelay = Math.max(6, Math.round(durationMs / steps));
   await ensureDebugger(tabId);
   await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
     type: "mouseMoved",
-    x: prep.sx,
-    y: prep.sy
+    x: sx,
+    y: sy
   });
   await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
     type: "mousePressed",
-    x: prep.sx,
-    y: prep.sy,
+    x: sx,
+    y: sy,
     button: "left",
     buttons: 1,
     clickCount: 1
   });
   for (let i = 1; i <= steps; i += 1) {
     const t = i / steps;
-    const ix = prep.sx + (prep.tx - prep.sx) * t;
-    const iy = prep.sy + (prep.ty - prep.sy) * t;
+    const ix = sx + (tx - sx) * t;
+    const iy = sy + (ty - sy) * t;
     await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: ix,
@@ -311,8 +564,8 @@ async function handleTrustedDrag(tabId, params, sendToTab, getHudSnapshot2) {
   }
   await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
     type: "mouseReleased",
-    x: prep.tx,
-    y: prep.ty,
+    x: tx,
+    y: ty,
     button: "left",
     buttons: 0,
     clickCount: 1
@@ -320,19 +573,24 @@ async function handleTrustedDrag(tabId, params, sendToTab, getHudSnapshot2) {
   return {
     dragged: true,
     trusted: true,
-    from: { x: Math.round(prep.sx * 100) / 100, y: Math.round(prep.sy * 100) / 100, label: prep.sourceLabel },
-    to: { x: Math.round(prep.tx * 100) / 100, y: Math.round(prep.ty * 100) / 100, label: prep.targetLabel },
+    from: { x: Math.round(sx * 100) / 100, y: Math.round(sy * 100) / 100, label: prep.sourceLabel },
+    to: { x: Math.round(tx * 100) / 100, y: Math.round(ty * 100) / 100, label: prep.targetLabel },
     steps
   };
 }
-async function handleTrustedPressKey(tabId, params, sendToTab, getHudSnapshot2) {
+async function handleTrustedPressKey(tabId, frameId, params, sendToTab, getHudSnapshot2) {
   if (params.uid || params.selector) {
-    await sendToTab(tabId, {
-      type: "dom_action",
-      action: "set_status",
-      params: { uid: params.uid, selector: params.selector, message: `KEY \xB7 ${params.key}` },
-      hudSnapshot: getHudSnapshot2()
-    });
+    await sendToTab(
+      tabId,
+      {
+        type: "dom_action",
+        action: "set_status",
+        params: { uid: params.uid, selector: params.selector, message: `KEY \xB7 ${params.key}` },
+        hudSnapshot: frameId === 0 ? getHudSnapshot2() : void 0
+      },
+      true,
+      frameId
+    );
   }
   await ensureDebugger(tabId);
   const modMask = modifiersToBitmask(params.modifiers);
@@ -548,7 +806,7 @@ async function cropAndScaleDataUrl(dataUrl, clip, dpr, scale, format, quality) {
     bitmap.close();
   }
 }
-async function captureTabScreenshot(tab, params, sendToTab, getHudSnapshot2) {
+async function captureTabScreenshot(tab, params, frameOffset, sendToTab, getHudSnapshot2) {
   if (!tab.active) {
     await chrome.tabs.update(tab.id, { active: true });
     await new Promise((r) => setTimeout(r, 50));
@@ -557,29 +815,44 @@ async function captureTabScreenshot(tab, params, sendToTab, getHudSnapshot2) {
   const format = params.format || (hasClip ? "png" : "jpeg");
   const quality = params.quality ?? 85;
   const scale = params.scale ?? (hasClip ? 2 : 1);
+  const targetFrameId = typeof params.frameId === "number" ? params.frameId : 0;
   let clipInfo = null;
   if (hasClip) {
-    const rectRes = await sendToTab(tab.id, {
-      type: "dom_action",
-      action: "get_rect",
-      params: {
-        uid: params.uid,
-        selector: params.selector,
-        clip: params.clip,
-        padding: params.padding ?? 8
+    const rectRes = await sendToTab(
+      tab.id,
+      {
+        type: "dom_action",
+        action: "get_rect",
+        params: {
+          uid: params.uid,
+          selector: params.selector,
+          clip: params.clip,
+          padding: params.padding ?? 8
+        },
+        hudSnapshot: targetFrameId === 0 ? getHudSnapshot2() : void 0
       },
-      hudSnapshot: getHudSnapshot2()
-    });
+      true,
+      targetFrameId
+    );
     if (rectRes && rectRes.__error) throw new Error(rectRes.__error);
-    clipInfo = rectRes;
+    clipInfo = {
+      ...rectRes,
+      x: Math.max(0, (rectRes.x || 0) + (frameOffset?.x || 0)),
+      y: Math.max(0, (rectRes.y || 0) + (frameOffset?.y || 0))
+    };
   }
   const shouldHideOverlay = params.hideOverlay ?? hasClip;
   if (shouldHideOverlay) {
-    await sendToTab(tab.id, {
-      type: "dom_action",
-      action: "set_overlay_hidden",
-      params: { hidden: true }
-    }).catch(() => {
+    await sendToTab(
+      tab.id,
+      {
+        type: "dom_action",
+        action: "set_overlay_hidden",
+        params: { hidden: true }
+      },
+      true,
+      0
+    ).catch(() => {
     });
   }
   let rawDataUrl;
@@ -589,11 +862,16 @@ async function captureTabScreenshot(tab, params, sendToTab, getHudSnapshot2) {
     rawDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, captureOpts);
   } finally {
     if (shouldHideOverlay) {
-      sendToTab(tab.id, {
-        type: "dom_action",
-        action: "set_overlay_hidden",
-        params: { hidden: false }
-      }).catch(() => {
+      sendToTab(
+        tab.id,
+        {
+          type: "dom_action",
+          action: "set_overlay_hidden",
+          params: { hidden: false }
+        },
+        false,
+        0
+      ).catch(() => {
       });
     }
   }
@@ -654,27 +932,112 @@ var MUTATING_ACTIONS = /* @__PURE__ */ new Set([
   "double_click",
   "drag",
   "fill",
+  "set_input_files",
+  "dialog",
   "select_option",
   "press_key",
   "scroll",
   "wait",
   "batch"
 ]);
-async function sendToTabContent(tabId, message, allowInject = true) {
+var recentOpenedByOpener = /* @__PURE__ */ new Map();
+var tabFrameUrlMap = /* @__PURE__ */ new Map();
+function initTabTrackingListeners() {
+  chrome.tabs.onCreated.addListener((tab) => {
+    if (typeof tab?.openerTabId === "number" && typeof tab?.id === "number") {
+      const list = recentOpenedByOpener.get(tab.openerTabId) || [];
+      list.push({
+        tabId: tab.id,
+        url: tab.pendingUrl || tab.url || "",
+        title: tab.title || "",
+        active: Boolean(tab.active),
+        createdAt: Date.now()
+      });
+      if (list.length > 5) list.shift();
+      recentOpenedByOpener.set(tab.openerTabId, list);
+    }
+  });
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    recentOpenedByOpener.delete(tabId);
+    tabFrameUrlMap.delete(tabId);
+  });
+}
+function parseFrameUid(uid) {
+  if (typeof uid !== "string") return { frameId: 0, localUid: uid };
+  const match = /^f(\d+)_(.+)$/.exec(uid);
+  if (!match) return { frameId: 0, localUid: uid };
+  return { frameId: Number(match[1]), localUid: match[2] };
+}
+function normalizeFrameParams(params) {
+  const localParams = { ...params };
+  let frameId = typeof params.frameId === "number" ? params.frameId : 0;
+  if (params.uid) {
+    const parsed = parseFrameUid(params.uid);
+    if (parsed.frameId > 0) frameId = parsed.frameId;
+    localParams.uid = parsed.localUid;
+  }
+  if (params.containerUid) {
+    const parsed = parseFrameUid(params.containerUid);
+    if (parsed.frameId > 0) frameId = parsed.frameId;
+    localParams.containerUid = parsed.localUid;
+  }
+  if (params.fromUid) {
+    const parsed = parseFrameUid(params.fromUid);
+    if (parsed.frameId > 0) frameId = parsed.frameId;
+    localParams.fromUid = parsed.localUid;
+  }
+  if (params.toUid) {
+    const parsed = parseFrameUid(params.toUid);
+    if (parsed.frameId > 0 && frameId === 0) frameId = parsed.frameId;
+    localParams.toUid = parsed.localUid;
+  }
+  localParams.frameId = frameId;
+  return { frameId, localParams };
+}
+async function sendToTabContent(tabId, message, allowInject = true, frameId = 0) {
+  const msgOpts = typeof frameId === "number" ? { frameId } : { frameId: 0 };
   try {
-    return await chrome.tabs.sendMessage(tabId, message);
+    return await chrome.tabs.sendMessage(tabId, message, msgOpts);
   } catch (err) {
+    const openDialog = getPendingDialog(tabId);
+    if (openDialog) {
+      throw new Error(
+        `\u9875\u9762\u5B58\u5728\u672A\u5904\u7406\u7684\u539F\u751F\u5F39\u7A97 (${openDialog.type}: "${openDialog.message}")\uFF0C\u8BF7\u5148\u8C03\u7528 chrome_dialog \u5904\u7406\u3002`
+      );
+    }
     if (!allowInject) throw err;
     const tab = await chrome.tabs.get(tabId);
     if (!isInjectableUrl(tab.url)) {
       throw new Error(`Cannot inspect or control restricted browser page: ${tab.url || "(no url)"}`);
     }
+    const target = frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
     await chrome.scripting.executeScript({
-      target: { tabId },
+      target,
       files: ["dist/content.js"]
     });
-    return await chrome.tabs.sendMessage(tabId, message);
+    return await chrome.tabs.sendMessage(tabId, message, msgOpts);
   }
+}
+async function resolveFrameViewportOffset(tabId, frameId) {
+  if (!frameId || frameId === 0) return { x: 0, y: 0 };
+  const frameUrl = tabFrameUrlMap.get(tabId)?.get(frameId) || "";
+  try {
+    const res = await sendToTabContent(
+      tabId,
+      {
+        type: "dom_action",
+        action: "get_iframe_offset",
+        params: { frameUrl }
+      },
+      true,
+      0
+    );
+    if (res && typeof res.x === "number" && typeof res.y === "number") {
+      return { x: res.x, y: res.y };
+    }
+  } catch {
+  }
+  return { x: 0, y: 0 };
 }
 async function resolveTab(tabId) {
   if (typeof tabId === "number") {
@@ -733,6 +1096,128 @@ function waitForTabLoad(tabId, timeoutMs = 15e3) {
     });
   });
 }
+async function enforceProtectionGuard(tab, action, params) {
+  if (!MUTATING_ACTIONS.has(action) || action === "wait" || action === "scroll") return;
+  const matchedDomain = findMatchedProtectedDomain(tab?.url);
+  if (matchedDomain && !isProtectedTabApproved(tab.id, tab.url)) {
+    runtimeState.paused = true;
+    pushActionLog("waiting_user", `\u53D7\u4FDD\u62A4\u7AD9\u70B9 (${matchedDomain})\uFF0C\u5DF2\u6682\u505C\u7B49\u5F85\u4EBA\u5DE5\u786E\u8BA4`);
+    await persistAndBroadcastState();
+    throw new Error(
+      `\u5F53\u524D\u9875\u9762\u547D\u4E2D\u53D7\u4FDD\u62A4\u57DF\u540D\u89C4\u5219 "${matchedDomain}"\uFF0C\u5DF2\u81EA\u52A8\u6682\u505C\u64CD\u63A7\u3002\u8BF7\u5148\u786E\u8BA4\u65E0\u8BEF\u540E\u5728\u72B6\u6001\u680F\u6216\u6258\u76D8\u70B9\u51FB\u300C\u7EE7\u7EED\u300D\u3002`
+    );
+  }
+  const riskKeyword = findSensitiveActionKeyword(action, params);
+  if (riskKeyword) {
+    runtimeState.paused = true;
+    pushActionLog("waiting_user", `\u68C0\u6D4B\u5230\u9AD8\u98CE\u9669\u64CD\u4F5C (${riskKeyword})\uFF0C\u7B49\u5F85\u4EBA\u5DE5\u786E\u8BA4`);
+    await persistAndBroadcastState();
+    throw new Error(
+      `\u68C0\u6D4B\u5230\u9AD8\u98CE\u9669\u654F\u611F\u64CD\u4F5C\u5173\u952E\u8BCD "${riskKeyword}"\uFF0C\u5DF2\u81EA\u52A8\u6682\u505C\u7B49\u5F85\u4EBA\u5DE5\u786E\u8BA4\u3002\u8BF7\u7531\u7528\u6237\u5728\u9875\u9762\u72B6\u6001\u680F\u6216\u6258\u76D8\u70B9\u51FB\u300C\u7EE7\u7EED\u300D\u540E\u518D\u6267\u884C\u3002`
+    );
+  }
+}
+async function collectMultiFrameSnapshot(tab, params) {
+  const topRes = await sendToTabContent(
+    tab.id,
+    {
+      type: "dom_action",
+      action: "snapshot",
+      params: { ...params, prefix: "" },
+      hudSnapshot: getHudSnapshot()
+    },
+    true,
+    0
+  );
+  if (topRes && topRes.__error) {
+    throw new Error(topRes.__error);
+  }
+  let frames = [];
+  if (chrome.webNavigation?.getAllFrames) {
+    try {
+      frames = await chrome.webNavigation.getAllFrames({ tabId: tab.id }) || [];
+    } catch {
+      frames = [];
+    }
+  }
+  const urlMap = /* @__PURE__ */ new Map();
+  const childSummaries = [];
+  const mergedElements = [...topRes.elements || []];
+  const mergedScrollables = [...topRes.scrollableContainers || []];
+  const maxTotal = params.maxElements ?? 180;
+  for (const frame of frames) {
+    if (!frame || frame.frameId === 0) continue;
+    urlMap.set(frame.frameId, frame.url || "");
+    if (!isInjectableUrl(frame.url)) continue;
+    if (mergedElements.length >= maxTotal) break;
+    try {
+      const childRes = await sendToTabContent(
+        tab.id,
+        {
+          type: "dom_action",
+          action: "snapshot",
+          params: {
+            maxElements: Math.max(20, maxTotal - mergedElements.length),
+            includeText: false,
+            prefix: `f${frame.frameId}_`
+          }
+        },
+        true,
+        frame.frameId
+      );
+      if (!childRes || childRes.__error) continue;
+      const childEls = (childRes.elements || []).map((el) => ({
+        ...el,
+        frameId: frame.frameId,
+        frameUrl: frame.url
+      }));
+      const childScrolls = (childRes.scrollableContainers || []).map((sc) => ({
+        ...sc,
+        frameId: frame.frameId,
+        frameUrl: frame.url
+      }));
+      mergedElements.push(...childEls);
+      mergedScrollables.push(...childScrolls);
+      childSummaries.push({
+        frameId: frame.frameId,
+        url: frame.url,
+        elementCount: childEls.length
+      });
+    } catch {
+    }
+  }
+  tabFrameUrlMap.set(tab.id, urlMap);
+  const output = {
+    ...topRes,
+    elements: mergedElements.slice(0, maxTotal),
+    scrollableContainers: mergedScrollables
+  };
+  if (childSummaries.length > 0) {
+    output.frames = childSummaries;
+  }
+  return output;
+}
+async function detectOpenedChildTab(openerTabId, actionStartTime) {
+  const candidates = recentOpenedByOpener.get(openerTabId);
+  if (!candidates || candidates.length === 0) return null;
+  const latest = candidates.filter((item) => item.createdAt >= actionStartTime - 50).pop();
+  if (!latest) return null;
+  try {
+    const tab = await chrome.tabs.get(latest.tabId);
+    const info = {
+      tabId: tab.id,
+      title: tab.title || latest.title || "",
+      url: tab.pendingUrl || tab.url || latest.url || "",
+      active: Boolean(tab.active)
+    };
+    if (tab.active) {
+      runtimeState.lastControlledTabId = tab.id;
+    }
+    return info;
+  } catch {
+    return null;
+  }
+}
 function summarizeDomAction(action, params) {
   const targetDesc = params.label || params.uid || params.selector || (typeof params.x === "number" ? `(${params.x},${params.y})` : "");
   switch (action) {
@@ -746,6 +1231,10 @@ function summarizeDomAction(action, params) {
       return `\u6B63\u5728\u62D6\u62FD: ${params.label || params.fromUid || params.fromSelector || "\u8D77\u70B9"} \u2192 ${params.toUid || params.toSelector || "\u7EC8\u70B9"}`;
     case "fill":
       return `\u6B63\u5728\u8F93\u5165: ${targetDesc}`;
+    case "set_input_files":
+      return `\u6B63\u5728\u6302\u8F7D\u6587\u4EF6: ${targetDesc}`;
+    case "dialog":
+      return `\u6B63\u5728\u5904\u7406\u5F39\u7A97: ${params.action || "status"}`;
     case "select_option":
       return `\u6B63\u5728\u9009\u62E9\u4E0B\u62C9\u9879: ${params.text || params.value}`;
     case "press_key":
@@ -772,6 +1261,10 @@ function recordDomCompletionLog(action, params, result) {
     pushActionLog("done", `\u5DF2\u5B8C\u6210\u62D6\u62FD: ${result?.from?.label || ""} \u2192 ${result?.to?.label || ""}`);
   } else if (action === "fill") {
     pushActionLog("done", `\u5DF2\u8F93\u5165: ${result?.label || targetDesc}`);
+  } else if (action === "set_input_files") {
+    pushActionLog("done", `\u5DF2\u6302\u8F7D ${result?.fileCount || 1} \u4E2A\u6587\u4EF6`);
+  } else if (action === "dialog") {
+    pushActionLog("done", `\u5DF2\u5904\u7406\u539F\u751F\u5F39\u7A97: ${params.action || "status"}`);
   } else if (action === "select_option") {
     pushActionLog("done", `\u5DF2\u9009\u62E9: ${result?.label || params.text || params.value}`);
   } else if (action === "snapshot") {
@@ -790,15 +1283,51 @@ async function handleAction(action, params) {
       hudAccent: runtimeState.hudAccent,
       hudState: runtimeState.hudState,
       hudMessage: runtimeState.hudMessage,
+      protectedDomains: runtimeState.protectedDomains,
+      guardSensitiveActions: runtimeState.guardSensitiveActions,
       lastControlledTabId: runtimeState.lastControlledTabId,
       debuggerAttachedTabs: getAttachedTabIds(),
       tabCount: tabs.length,
       activeTab: activeTab ? { tabId: activeTab.id, title: activeTab.title, url: activeTab.url } : null
     };
   }
+  if (action === "toggle_pause") {
+    runtimeState.paused = !runtimeState.paused;
+    if (runtimeState.paused) {
+      clearApprovedProtectedTabs();
+    } else {
+      await approveCurrentTabAfterResume();
+    }
+    pushActionLog(
+      runtimeState.paused ? "paused" : "idle",
+      runtimeState.paused ? "\u5DF2\u7531\u6258\u76D8\u6682\u505C\uFF08\u4EBA\u5DE5\u63A5\u7BA1\u4E2D\uFF09" : "\u5DF2\u7531\u6258\u76D8\u6062\u590D AI \u64CD\u63A7"
+    );
+    await persistAndBroadcastState();
+    return getHudSnapshot();
+  }
+  if (action === "set_theme") {
+    if (params.theme === "dark" || params.theme === "light") {
+      runtimeState.hudTheme = params.theme;
+    }
+    if (typeof params.accent === "string" && /^#[0-9a-fA-F]{6}$/.test(params.accent)) {
+      runtimeState.hudAccent = params.accent;
+    }
+    await persistAndBroadcastState();
+    return getHudSnapshot();
+  }
+  if (action === "set_dock" && (params.dock === "bottom" || params.dock === "top" || params.dock === "right")) {
+    runtimeState.hudDock = params.dock;
+    await persistAndBroadcastState();
+    return getHudSnapshot();
+  }
+  if (action === "set_visibility") {
+    runtimeState.hudVisible = Boolean(params.visible);
+    await persistAndBroadcastState();
+    return getHudSnapshot();
+  }
   if (runtimeState.paused && MUTATING_ACTIONS.has(action)) {
     throw new Error(
-      "Chrome \u63A7\u5236\u5DF2\u88AB\u7528\u6237\u5728\u72B6\u6001\u680F\u6682\u505C\uFF08\u4EBA\u5DE5\u63A5\u7BA1\u4E2D\uFF09\u3002\u8BF7\u63D0\u793A\u7528\u6237\u5728\u72B6\u6001\u680F\u6216\u6269\u5C55\u5F39\u7A97\u70B9\u51FB\u300C\u7EE7\u7EED\u300D\u540E\u518D\u8BD5\u3002"
+      "Chrome \u63A7\u5236\u5DF2\u88AB\u6682\u505C\uFF08\u4EBA\u5DE5\u63A5\u7BA1\u6216\u4FDD\u62A4\u786E\u8BA4\u4E2D\uFF09\u3002\u8BF7\u63D0\u793A\u7528\u6237\u5728\u72B6\u6001\u680F\u3001\u6269\u5C55\u5F39\u7A97\u6216\u6258\u76D8\u70B9\u51FB\u300C\u7EE7\u7EED\u300D\u540E\u518D\u8BD5\u3002"
     );
   }
   switch (action) {
@@ -871,9 +1400,43 @@ async function handleAction(action, params) {
       const detached = await detachDebugger(tab.id);
       return { tabId: tab.id, detached };
     }
+    case "dialog": {
+      const tab = await resolveTab(params.tabId);
+      pushActionLog("working", summarizeDomAction("dialog", params));
+      const res = await handleDialogAction(tab.id, params);
+      recordDomCompletionLog("dialog", params, res);
+      schedulePersistAndBroadcast();
+      return res;
+    }
+    case "set_input_files": {
+      const tab = await resolveTab(params.tabId);
+      await enforceProtectionGuard(tab, "set_input_files", params);
+      const { frameId, localParams } = normalizeFrameParams(params);
+      pushActionLog("working", summarizeDomAction("set_input_files", params));
+      const res = await handleSetInputFiles(
+        tab.id,
+        frameId,
+        localParams,
+        sendToTabContent,
+        getHudSnapshot
+      );
+      recordDomCompletionLog("set_input_files", params, res);
+      schedulePersistAndBroadcast();
+      return res;
+    }
     case "screenshot": {
       const tab = await resolveTab(params.tabId);
-      return captureTabScreenshot(tab, params, sendToTabContent, getHudSnapshot);
+      const { frameId, localParams } = normalizeFrameParams(params);
+      const frameOffset = await resolveFrameViewportOffset(tab.id, frameId);
+      return captureTabScreenshot(tab, localParams, frameOffset, sendToTabContent, getHudSnapshot);
+    }
+    case "snapshot": {
+      const tab = await resolveTab(params.tabId);
+      pushActionLog("working", summarizeDomAction("snapshot", params));
+      const res = await collectMultiFrameSnapshot(tab, params);
+      recordDomCompletionLog("snapshot", params, res);
+      schedulePersistAndBroadcast();
+      return { tabId: tab.id, ...res };
     }
     case "batch": {
       const steps = Array.isArray(params.actions) ? params.actions : [];
@@ -895,63 +1458,82 @@ async function handleAction(action, params) {
         if (defaultTabId !== void 0 && stepParams.tabId === void 0) {
           stepParams.tabId = defaultTabId;
         }
-        if (DOM_ACTIONS.has(step.action) && !stepParams.trusted) {
+        const { frameId: firstFrameId } = normalizeFrameParams(stepParams);
+        if (DOM_ACTIONS.has(step.action) && step.action !== "snapshot" && !stepParams.trusted) {
           const tab = await resolveTab(stepParams.tabId);
           const chunk = [];
           while (i < steps.length) {
             const cur = steps[i];
-            if (!cur || !cur.action || !DOM_ACTIONS.has(cur.action)) break;
+            if (!cur || !cur.action || !DOM_ACTIONS.has(cur.action) || cur.action === "snapshot") {
+              break;
+            }
             const curParams = { ...cur.params || {} };
             if (defaultTabId !== void 0 && curParams.tabId === void 0) {
               curParams.tabId = defaultTabId;
             }
             if (curParams.trusted) break;
             if (curParams.tabId !== void 0 && curParams.tabId !== tab.id) break;
-            chunk.push({ index: i, action: cur.action, params: curParams });
+            const normalized = normalizeFrameParams(curParams);
+            if (normalized.frameId !== firstFrameId) break;
+            await enforceProtectionGuard(tab, cur.action, curParams);
+            chunk.push({ index: i, action: cur.action, params: normalized.localParams });
             i += 1;
           }
-          const firstChunk = chunk[0];
-          if (firstChunk.action !== "get_text") {
-            pushActionLog(
-              chunk.length > 1 ? "working" : firstChunk.action === "set_status" ? firstChunk.params.state || "working" : "working",
-              chunk.length > 1 ? `\u6279\u91CF\u6267\u884C ${chunk.length} \u6B65\u64CD\u4F5C...` : summarizeDomAction(firstChunk.action, firstChunk.params)
-            );
-          }
-          const batchRes = await sendToTabContent(tab.id, {
-            type: "dom_batch",
-            steps: chunk,
-            stopOnError,
-            hudSnapshot: getHudSnapshot()
-          });
-          if (batchRes && batchRes.__error) {
-            throw new Error(batchRes.__error);
-          }
-          const chunkResults = Array.isArray(batchRes?.results) ? batchRes.results : [];
-          for (let j = 0; j < chunkResults.length; j += 1) {
-            const item = chunkResults[j];
-            const src = chunk[j];
-            if (item.ok) {
-              recordDomCompletionLog(src.action, src.params, item.result);
-              results.push({
-                index: src.index,
-                action: src.action,
-                ok: true,
-                result: { tabId: tab.id, ...item.result }
-              });
-            } else {
-              if (stopOnError) {
-                schedulePersistAndBroadcast();
-                throw new Error(`Batch failed at step ${src.index} (${src.action}): ${item.error}`);
-              }
-              results.push({
-                index: src.index,
-                action: src.action,
-                ok: false,
-                error: item.error
-              });
+          if (chunk.length > 0) {
+            const firstChunk = chunk[0];
+            if (firstChunk.action !== "get_text") {
+              pushActionLog(
+                chunk.length > 1 ? "working" : firstChunk.action === "set_status" ? firstChunk.params.state || "working" : "working",
+                chunk.length > 1 ? `\u6279\u91CF\u6267\u884C ${chunk.length} \u6B65\u64CD\u4F5C...` : summarizeDomAction(firstChunk.action, firstChunk.params)
+              );
             }
+            const batchStartTs = Date.now();
+            const batchRes = await sendToTabContent(
+              tab.id,
+              {
+                type: "dom_batch",
+                steps: chunk,
+                stopOnError,
+                hudSnapshot: firstFrameId === 0 ? getHudSnapshot() : void 0
+              },
+              true,
+              firstFrameId
+            );
+            if (batchRes && batchRes.__error) {
+              throw new Error(batchRes.__error);
+            }
+            const openedTab = await detectOpenedChildTab(tab.id, batchStartTs);
+            const chunkResults = Array.isArray(batchRes?.results) ? batchRes.results : [];
+            for (let j = 0; j < chunkResults.length; j += 1) {
+              const item = chunkResults[j];
+              const src = chunk[j];
+              if (item.ok) {
+                recordDomCompletionLog(src.action, src.params, item.result);
+                const payload = { tabId: tab.id, ...item.result };
+                if (j === chunkResults.length - 1 && openedTab) {
+                  payload.openedTab = openedTab;
+                }
+                results.push({
+                  index: src.index,
+                  action: src.action,
+                  ok: true,
+                  result: payload
+                });
+              } else {
+                if (stopOnError) {
+                  schedulePersistAndBroadcast();
+                  throw new Error(`Batch failed at step ${src.index} (${src.action}): ${item.error}`);
+                }
+                results.push({
+                  index: src.index,
+                  action: src.action,
+                  ok: false,
+                  error: item.error
+                });
+              }
+            }
+            continue;
           }
-          continue;
         }
         try {
           const res = await handleAction(step.action, stepParams);
@@ -969,7 +1551,6 @@ async function handleAction(action, params) {
       schedulePersistAndBroadcast();
       return { count: results.length, results };
     }
-    case "snapshot":
     case "click":
     case "double_click":
     case "drag":
@@ -981,42 +1562,71 @@ async function handleAction(action, params) {
     case "get_text":
     case "set_status": {
       const tab = await resolveTab(params.tabId);
+      await enforceProtectionGuard(tab, action, params);
+      const { frameId, localParams } = normalizeFrameParams(params);
       const logState = action === "set_status" ? params.state || "working" : "working";
       if (action !== "get_text") {
         pushActionLog(logState, summarizeDomAction(action, params));
       }
+      const actionStartTs = Date.now();
       let result;
-      if (params.trusted && (action === "click" || action === "double_click")) {
+      if (localParams.trusted && (action === "click" || action === "double_click")) {
+        const offset = await resolveFrameViewportOffset(tab.id, frameId);
         result = await handleTrustedMouseClick(
           tab.id,
-          params,
-          action === "double_click" || Boolean(params.doubleClick) || params.clickCount === 2,
+          frameId,
+          offset,
+          localParams,
+          action === "double_click" || Boolean(localParams.doubleClick) || localParams.clickCount === 2,
           sendToTabContent,
           getHudSnapshot
         );
-      } else if (params.trusted && action === "drag") {
-        result = await handleTrustedDrag(tab.id, params, sendToTabContent, getHudSnapshot);
-      } else if (params.trusted && action === "press_key") {
-        result = await handleTrustedPressKey(tab.id, params, sendToTabContent, getHudSnapshot);
+      } else if (localParams.trusted && action === "drag") {
+        const offset = await resolveFrameViewportOffset(tab.id, frameId);
+        result = await handleTrustedDrag(
+          tab.id,
+          frameId,
+          offset,
+          localParams,
+          sendToTabContent,
+          getHudSnapshot
+        );
+      } else if (localParams.trusted && action === "press_key") {
+        result = await handleTrustedPressKey(
+          tab.id,
+          frameId,
+          localParams,
+          sendToTabContent,
+          getHudSnapshot
+        );
       } else {
-        result = await sendToTabContent(tab.id, {
-          type: "dom_action",
-          action,
-          params,
-          hudSnapshot: getHudSnapshot()
-        });
+        result = await sendToTabContent(
+          tab.id,
+          {
+            type: "dom_action",
+            action,
+            params: localParams,
+            hudSnapshot: frameId === 0 ? getHudSnapshot() : void 0
+          },
+          true,
+          frameId
+        );
         if (result && result.__error) {
           throw new Error(result.__error);
         }
       }
+      const openedTab = action === "click" || action === "double_click" || action === "press_key" ? await detectOpenedChildTab(tab.id, actionStartTs) : null;
       recordDomCompletionLog(action, params, result);
       if (action !== "get_text") {
         schedulePersistAndBroadcast();
       }
-      return {
+      const finalResult = {
         tabId: tab.id,
         ...result
       };
+      if (frameId > 0) finalResult.frameId = frameId;
+      if (openedTab) finalResult.openedTab = openedTab;
+      return finalResult;
     }
     default:
       throw new Error(`Unknown action: ${action}`);
@@ -1026,20 +1636,29 @@ async function handleAction(action, params) {
 // extension/src/background/index.js
 var wsClient = new BridgeWsClient(handleAction);
 initDebuggerLifecycleListeners();
+initTabTrackingListeners();
 var MESSAGE_HANDLERS = {
   /** 获取当前 HUD 与连接状态快照 */
   hud_get_state(_msg, sendResponse) {
     sendResponse(getHudSnapshot());
     return false;
   },
-  /** 切换人工暂停 / 恢复接管状态 */
+  /** 切换人工暂停 / 恢复接管状态（恢复时自动放行当前标签页域名） */
   hud_toggle_pause(_msg, sendResponse) {
     runtimeState.paused = !runtimeState.paused;
-    pushActionLog(
-      runtimeState.paused ? "paused" : "idle",
-      runtimeState.paused ? "\u5DF2\u7531\u7528\u6237\u6682\u505C\uFF08\u4EBA\u5DE5\u63A5\u7BA1\u4E2D\uFF09" : "\u5DF2\u6062\u590D AI \u64CD\u63A7"
-    );
-    persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+    (async () => {
+      if (runtimeState.paused) {
+        clearApprovedProtectedTabs();
+      } else {
+        await approveCurrentTabAfterResume();
+      }
+      pushActionLog(
+        runtimeState.paused ? "paused" : "idle",
+        runtimeState.paused ? "\u5DF2\u7531\u7528\u6237\u6682\u505C\uFF08\u4EBA\u5DE5\u63A5\u7BA1\u4E2D\uFF09" : "\u5DF2\u6062\u590D AI \u64CD\u63A7"
+      );
+      await persistAndBroadcastState();
+      sendResponse(getHudSnapshot());
+    })();
     return true;
   },
   /** 显示或隐藏页面状态栏 */
@@ -1077,6 +1696,17 @@ var MESSAGE_HANDLERS = {
     sendResponse(getHudSnapshot());
     return false;
   },
+  /** 更新受保护域名规则与高风险操作确认开关 */
+  popup_update_protection(msg, sendResponse) {
+    if (typeof msg.domainsText === "string") {
+      runtimeState.protectedDomains = parseDomainRules(msg.domainsText);
+    }
+    if (typeof msg.guardSensitiveActions === "boolean") {
+      runtimeState.guardSensitiveActions = msg.guardSensitiveActions;
+    }
+    persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+    return true;
+  },
   /** 清空历史操作时间线日志 */
   hud_clear_logs(_msg, sendResponse) {
     runtimeState.actionLog = [];
@@ -1111,12 +1741,17 @@ var MESSAGE_HANDLERS = {
         const tab = await resolveTab();
         pushActionLog("working", "\u6D4B\u8BD5\u63D0\u793A\uFF1A\u72B6\u6001\u680F\u3001\u9AD8\u4EAE\u6846\u4E0E\u865A\u62DF\u5149\u6807\u5DE5\u4F5C\u6B63\u5E38");
         await persistAndBroadcastState();
-        const res = await sendToTabContent(tab.id, {
-          type: "dom_action",
-          action: "test_hud",
-          params: {},
-          hudSnapshot: getHudSnapshot()
-        });
+        const res = await sendToTabContent(
+          tab.id,
+          {
+            type: "dom_action",
+            action: "test_hud",
+            params: {},
+            hudSnapshot: getHudSnapshot()
+          },
+          true,
+          0
+        );
         if (res && res.__error) {
           sendResponse({ ok: false, error: res.__error });
         } else {

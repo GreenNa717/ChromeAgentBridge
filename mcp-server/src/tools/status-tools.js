@@ -36,11 +36,26 @@ export function registerStatusTools(server, hub) {
       message: z.string().describe("Status message shown in the Chrome HUD"),
       uid: z.string().optional().describe("Optional element uid to highlight"),
       selector: z.string().optional().describe("Optional CSS selector to highlight"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
     },
-    ({ state, message, uid, selector, tabId }) =>
+    ({ state, message, uid, selector, frameId, tabId }) =>
       withToolErrorHandling(() =>
-        hub.callExtension("set_status", { state, message, uid, selector, tabId })
+        hub.callExtension("set_status", { state, message, uid, selector, frameId, tabId })
+      )
+  );
+
+  server.tool(
+    "chrome_dialog",
+    "Inspect or handle a native browser JavaScript dialog (alert, confirm, prompt, or beforeunload) on a Chrome tab via chrome.debugger.",
+    {
+      action: z.enum(["status", "accept", "dismiss"]).describe("Query open dialog state, accept (OK), or dismiss (Cancel)"),
+      promptText: z.string().optional().describe("Optional text entered when accepting a prompt() dialog"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
+    },
+    ({ action, promptText, tabId }) =>
+      withToolErrorHandling(() =>
+        hub.callExtension("dialog", { action, promptText, tabId })
       )
   );
 }
