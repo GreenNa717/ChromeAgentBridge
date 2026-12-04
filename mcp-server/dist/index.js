@@ -1,0 +1,960 @@
+// mcp-server/src/index.js
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+
+// mcp-server/src/config/constants.js
+var BRIDGE_CONFIG = {
+  /** 仅绑定本机回环地址，防止局域网暴露 */
+  host: "127.0.0.1",
+  /** 默认 WebSocket / HTTP 健康检查端口，支持环境变量覆盖 */
+  port: Number.parseInt(process.env.CHROME_BRIDGE_PORT || "18923", 10),
+  /** 单次扩展指令默认超时时间（毫秒） */
+  defaultTimeoutMs: 25e3,
+  /** 等待扩展或 Hub 就绪的最大阻塞时间（毫秒） */
+  bridgeReadyWaitMs: 3500,
+  /** Peer 模式断开后尝试重新竞选 Hub 或重连的间隔（毫秒） */
+  peerReconnectDelayMs: 250,
+  /** MCP 服务注册名称 */
+  serverName: "chrome-agent-bridge",
+  /** MCP 服务版本号 */
+  serverVersion: "1.3.0"
+};
+
+// mcp-server/src/bridge/ws-hub.js
+import crypto from "node:crypto";
+import http from "node:http";
+import { WebSocketServer, WebSocket } from "ws";
+var BridgeHubManager = class {
+  /**
+   * 初始化桥接管理器实例
+   * @param {typeof BRIDGE_CONFIG} [config] 可选自定义配置对象
+   */
+  constructor(config = BRIDGE_CONFIG) {
+    this.config = config;
+    this.mode = "starting";
+    this.httpServer = null;
+    this.wss = null;
+    this.activeExtension = null;
+    this.peerClients = /* @__PURE__ */ new Set();
+    this.peerRouteMap = /* @__PURE__ */ new Map();
+    this.peerSocket = null;
+    this.peerReconnectTimer = null;
+    this.clientConnectedAt = null;
+    this.lastHeartbeatAt = null;
+    this.lastNetworkError = null;
+    this.readyWaiters = [];
+    this.pendingRequests = /* @__PURE__ */ new Map();
+  }
+  /**
+   * 获取当前本机服务的基础 WebSocket 地址
+   * @returns {string} WebSocket URL
+   */
+  getWsUrl() {
+    return `ws://${this.config.host}:${this.config.port}`;
+  }
+  /**
+   * 唤醒所有正在等待桥接就绪的调用方
+   */
+  notifyReady() {
+    while (this.readyWaiters.length > 0) {
+      const waiter = this.readyWaiters.shift();
+      waiter?.();
+    }
+  }
+  /**
+   * 批量拒绝所有尚未收到回复的挂起请求
+   * @param {string} reason 失败原因描述
+   */
+  rejectAllPending(reason) {
+    for (const [reqId, pending] of this.pendingRequests.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+      this.pendingRequests.delete(reqId);
+    }
+  }
+  /**
+   * 启动 Hub 服务；若端口已被占用则自动转入 Peer 中继模式
+   */
+  start() {
+    this.cleanupHubServers();
+    const httpServer = http.createServer((req, res) => {
+      this.handleHttpRequest(req, res);
+    });
+    const wss = new WebSocketServer({
+      noServer: true,
+      perMessageDeflate: false
+    });
+    httpServer.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit("connection", ws, req);
+      });
+    });
+    wss.on("connection", (ws, req) => {
+      const reqUrl = new URL(req.url || "/", `http://${this.config.host}:${this.config.port}`);
+      const role = reqUrl.searchParams.get("role");
+      if (role === "mcp-peer") {
+        this.handlePeerConnection(ws);
+      } else {
+        this.handleExtensionConnection(ws);
+      }
+    });
+    httpServer.once("listening", () => {
+      this.httpServer = httpServer;
+      this.wss = wss;
+      this.mode = "hub";
+      this.lastNetworkError = null;
+      console.error(`[chrome-agent-bridge] Hub \u670D\u52A1\u5DF2\u542F\u52A8: ${this.getWsUrl()}`);
+    });
+    httpServer.once("error", (err) => {
+      if (err && err.code === "EADDRINUSE") {
+        console.error(`[chrome-agent-bridge] \u7AEF\u53E3 ${this.config.port} \u5DF2\u88AB\u5360\u7528\uFF0C\u5207\u6362\u4E3A Peer \u4E2D\u7EE7\u6A21\u5F0F`);
+        try {
+          wss.close();
+          httpServer.close();
+        } catch {
+        }
+        this.connectAsPeer();
+        return;
+      }
+      this.lastNetworkError = err?.message || String(err);
+      console.error(`[chrome-agent-bridge] Hub \u76D1\u542C\u5F02\u5E38 (${this.getWsUrl()}): ${this.lastNetworkError}`);
+    });
+    httpServer.listen(this.config.port, this.config.host);
+  }
+  /**
+   * 释放旧的 HTTP / WebSocket Server 实例
+   */
+  cleanupHubServers() {
+    if (this.wss) {
+      try {
+        this.wss.close();
+      } catch {
+      }
+      this.wss = null;
+    }
+    if (this.httpServer) {
+      try {
+        this.httpServer.close();
+      } catch {
+      }
+      this.httpServer = null;
+    }
+  }
+  /**
+   * 优雅关闭所有监听与连接，供进程退出时调用
+   * @returns {Promise<void>}
+   */
+  async stop() {
+    if (this.peerReconnectTimer) {
+      clearTimeout(this.peerReconnectTimer);
+      this.peerReconnectTimer = null;
+    }
+    this.rejectAllPending("Bridge hub stopping.");
+    try {
+      this.activeExtension?.close(1e3, "Server shutting down");
+    } catch {
+    }
+    try {
+      this.peerSocket?.close(1e3, "Peer shutting down");
+    } catch {
+    }
+    this.cleanupHubServers();
+  }
+  /**
+   * 处理本机 HTTP 请求（主要供桌面托盘程序与诊断工具轮询 `/health`）
+   * @param {http.IncomingMessage} req 请求对象
+   * @param {http.ServerResponse} res 响应对象
+   */
+  handleHttpRequest(req, res) {
+    const reqUrl = new URL(req.url || "/", `http://${this.config.host}:${this.config.port}`);
+    if (req.method === "GET" && reqUrl.pathname === "/health") {
+      const extensionConnected = Boolean(
+        this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN
+      );
+      const payload = {
+        ok: true,
+        service: this.config.serverName,
+        version: this.config.serverVersion,
+        mode: this.mode,
+        wsUrl: this.getWsUrl(),
+        extensionConnected,
+        clientConnectedAt: this.clientConnectedAt,
+        lastHeartbeatAt: this.lastHeartbeatAt,
+        peerCount: this.peerClients.size
+      };
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: "Not Found" }));
+  }
+  /**
+   * 处理 Chrome 扩展接入的 WebSocket 连接
+   * @param {WebSocket} ws 扩展侧 Socket
+   */
+  handleExtensionConnection(ws) {
+    if (this.activeExtension && this.activeExtension !== ws && this.activeExtension.readyState === WebSocket.OPEN) {
+      console.error("[chrome-agent-bridge] \u68C0\u6D4B\u5230\u65B0\u7684\u6269\u5C55\u8FDE\u63A5\uFF0C\u66FF\u6362\u65E7\u8FDE\u63A5");
+      try {
+        this.activeExtension.close(1e3, "Replaced by newer connection");
+      } catch {
+      }
+    }
+    this.activeExtension = ws;
+    this.clientConnectedAt = (/* @__PURE__ */ new Date()).toISOString();
+    this.lastHeartbeatAt = this.clientConnectedAt;
+    console.error(`[chrome-agent-bridge] Chrome \u6269\u5C55\u5DF2\u8FDE\u63A5: ${this.clientConnectedAt}`);
+    this.notifyReady();
+    ws.on("message", (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (msg.type === "ping") {
+        this.lastHeartbeatAt = (/* @__PURE__ */ new Date()).toISOString();
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+        }
+        return;
+      }
+      if (msg.type === "response" && msg.requestId) {
+        const targetPeer = this.peerRouteMap.get(msg.requestId);
+        if (targetPeer) {
+          this.peerRouteMap.delete(msg.requestId);
+          if (targetPeer.readyState === WebSocket.OPEN) {
+            targetPeer.send(JSON.stringify(msg));
+          }
+          return;
+        }
+        const pending = this.pendingRequests.get(msg.requestId);
+        if (!pending) return;
+        this.pendingRequests.delete(msg.requestId);
+        clearTimeout(pending.timer);
+        if (msg.ok) {
+          pending.resolve(msg.result);
+        } else {
+          pending.reject(new Error(msg.error || "Extension action failed"));
+        }
+      }
+    });
+    ws.on("close", () => {
+      if (this.activeExtension !== ws) return;
+      this.activeExtension = null;
+      console.error("[chrome-agent-bridge] Chrome \u6269\u5C55\u5DF2\u65AD\u5F00");
+      this.rejectAllPending("Chrome extension disconnected while executing command.");
+      for (const [reqId, targetPeer] of this.peerRouteMap.entries()) {
+        if (targetPeer.readyState === WebSocket.OPEN) {
+          targetPeer.send(
+            JSON.stringify({
+              type: "response",
+              requestId: reqId,
+              ok: false,
+              error: "Chrome extension disconnected while executing command."
+            })
+          );
+        }
+        this.peerRouteMap.delete(reqId);
+      }
+    });
+    ws.on("error", (err) => {
+      console.error(`[chrome-agent-bridge] \u6269\u5C55 Socket \u5F02\u5E38: ${err.message}`);
+    });
+  }
+  /**
+   * 处理 Peer MCP 客户端连入 Hub 的连接
+   * @param {WebSocket} peerWs Peer 侧 Socket
+   */
+  handlePeerConnection(peerWs) {
+    this.peerClients.add(peerWs);
+    console.error(`[chrome-agent-bridge] MCP Peer \u5DF2\u8FDE\u5165\uFF08\u5F53\u524D\u603B\u6570: ${this.peerClients.size}\uFF09`);
+    peerWs.on("message", (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (msg.type === "peer_status" && msg.requestId) {
+        const connected = Boolean(
+          this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN
+        );
+        peerWs.send(
+          JSON.stringify({
+            type: "response",
+            requestId: msg.requestId,
+            ok: true,
+            result: {
+              hubConnectedToExtension: connected,
+              clientConnectedAt: this.clientConnectedAt,
+              lastHeartbeatAt: this.lastHeartbeatAt
+            }
+          })
+        );
+        return;
+      }
+      if (msg.type === "request" && msg.requestId) {
+        if (!this.activeExtension || this.activeExtension.readyState !== WebSocket.OPEN) {
+          peerWs.send(
+            JSON.stringify({
+              type: "response",
+              requestId: msg.requestId,
+              ok: false,
+              error: `Chrome extension is not connected to ${this.getWsUrl()}. Make sure the Antigravity Chrome Bridge extension is loaded and enabled in your Chrome.`
+            })
+          );
+          return;
+        }
+        this.peerRouteMap.set(msg.requestId, peerWs);
+        try {
+          this.activeExtension.send(JSON.stringify(msg));
+        } catch (err) {
+          this.peerRouteMap.delete(msg.requestId);
+          peerWs.send(
+            JSON.stringify({
+              type: "response",
+              requestId: msg.requestId,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err)
+            })
+          );
+        }
+      }
+    });
+    peerWs.on("close", () => {
+      this.peerClients.delete(peerWs);
+      for (const [reqId, owner] of this.peerRouteMap.entries()) {
+        if (owner === peerWs) this.peerRouteMap.delete(reqId);
+      }
+    });
+  }
+  /**
+   * 以 Peer 身份连接到当前运行的 Hub
+   */
+  connectAsPeer() {
+    this.mode = "peer";
+    if (this.peerSocket && (this.peerSocket.readyState === WebSocket.OPEN || this.peerSocket.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    const ws = new WebSocket(`${this.getWsUrl()}/?role=mcp-peer`, {
+      perMessageDeflate: false
+    });
+    this.peerSocket = ws;
+    ws.on("open", () => {
+      this.lastNetworkError = null;
+      console.error("[chrome-agent-bridge] \u5DF2\u4F5C\u4E3A Peer \u63A5\u5165\u73B0\u6709 Hub");
+      this.notifyReady();
+    });
+    ws.on("message", (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (msg.type === "response" && msg.requestId) {
+        const pending = this.pendingRequests.get(msg.requestId);
+        if (!pending) return;
+        this.pendingRequests.delete(msg.requestId);
+        clearTimeout(pending.timer);
+        if (msg.ok) {
+          pending.resolve(msg.result);
+        } else {
+          pending.reject(new Error(msg.error || "Extension action failed"));
+        }
+      }
+    });
+    ws.on("close", () => {
+      if (this.peerSocket !== ws) return;
+      this.peerSocket = null;
+      this.rejectAllPending("Hub connection closed; reconnecting...");
+      if (!this.peerReconnectTimer) {
+        this.peerReconnectTimer = setTimeout(() => {
+          this.peerReconnectTimer = null;
+          this.start();
+        }, this.config.peerReconnectDelayMs);
+      }
+    });
+    ws.on("error", (err) => {
+      this.lastNetworkError = err?.message || String(err);
+    });
+  }
+  /**
+   * 判断当前桥接通道是否就绪
+   * @returns {boolean} 是否可发送指令
+   */
+  isBridgeReady() {
+    if (this.mode === "hub") {
+      return Boolean(this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN);
+    }
+    if (this.mode === "peer") {
+      return Boolean(this.peerSocket && this.peerSocket.readyState === WebSocket.OPEN);
+    }
+    return false;
+  }
+  /**
+   * 等待桥接链路就绪，超时后抛出清晰提示
+   * @param {number} [waitMs] 最大等待毫秒数
+   * @returns {Promise<void>}
+   */
+  ensureBridgeReady(waitMs = this.config.bridgeReadyWaitMs) {
+    if (this.isBridgeReady()) {
+      return Promise.resolve();
+    }
+    if (this.lastNetworkError && this.mode === "starting") {
+      return Promise.reject(
+        new Error(`Local WebSocket port ${this.config.port} error (${this.lastNetworkError}).`)
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const onReady = () => {
+        if (!this.isBridgeReady()) return;
+        clearTimeout(timer);
+        const idx = this.readyWaiters.indexOf(onReady);
+        if (idx !== -1) this.readyWaiters.splice(idx, 1);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        const idx = this.readyWaiters.indexOf(onReady);
+        if (idx !== -1) this.readyWaiters.splice(idx, 1);
+        reject(
+          new Error(
+            `Chrome extension is not connected to ${this.getWsUrl()} (mode=${this.mode}). Make sure the Antigravity Chrome Bridge extension is loaded and enabled in your Chrome.`
+          )
+        );
+      }, waitMs);
+      this.readyWaiters.push(onReady);
+    });
+  }
+  /**
+   * 向 Chrome 扩展派发指令并等待异步回包
+   * @param {string} action 动作名称
+   * @param {Record<string, any>} [params] 动作参数
+   * @param {number} [timeoutMs] 超时毫秒数
+   * @returns {Promise<any>} 扩展执行结果
+   */
+  async callExtension(action, params = {}, timeoutMs = this.config.defaultTimeoutMs) {
+    await this.ensureBridgeReady();
+    const targetSocket = this.mode === "hub" ? this.activeExtension : this.peerSocket;
+    if (!targetSocket || targetSocket.readyState !== WebSocket.OPEN) {
+      throw new Error("Chrome bridge socket is not open.");
+    }
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRequests.delete(requestId);
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for Chrome action "${action}".`));
+      }, timeoutMs);
+      this.pendingRequests.set(requestId, { resolve, reject, timer });
+      try {
+        targetSocket.send(
+          JSON.stringify({
+            type: action === "__peer_status__" ? "peer_status" : "request",
+            requestId,
+            action,
+            params
+          })
+        );
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingRequests.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+  /**
+   * 查询完整连接状态（兼容 Hub 与 Peer 两种运行模式）
+   * @returns {Promise<Record<string, any>>} 状态对象
+   */
+  async getFullStatus() {
+    if (this.mode === "hub") {
+      const connected = Boolean(
+        this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN
+      );
+      if (!connected) {
+        return {
+          mode: this.mode,
+          connected: false,
+          wsUrl: this.getWsUrl(),
+          hint: `Load the extension in chrome://extensions (Developer mode -> Load unpacked) and make sure it points to ${this.getWsUrl()}.`
+        };
+      }
+      const status = await this.callExtension("status", {}, 5e3);
+      return {
+        mode: this.mode,
+        connected: true,
+        wsUrl: this.getWsUrl(),
+        clientConnectedAt: this.clientConnectedAt,
+        lastHeartbeatAt: this.lastHeartbeatAt,
+        ...status
+      };
+    }
+    if (this.mode === "peer" && this.peerSocket && this.peerSocket.readyState === WebSocket.OPEN) {
+      const peerStatus = await this.callExtension("__peer_status__", {}, 3e3);
+      if (!peerStatus.hubConnectedToExtension) {
+        return {
+          mode: this.mode,
+          connected: false,
+          wsUrl: this.getWsUrl(),
+          hint: "Hub is running, waiting for the Chrome extension to connect."
+        };
+      }
+      const status = await this.callExtension("status", {}, 5e3);
+      return {
+        mode: this.mode,
+        connected: true,
+        wsUrl: this.getWsUrl(),
+        ...peerStatus,
+        ...status
+      };
+    }
+    return {
+      mode: this.mode,
+      connected: false,
+      wsUrl: this.getWsUrl(),
+      lastNetworkError: this.lastNetworkError
+    };
+  }
+};
+
+// mcp-server/src/tools/registry.js
+function textResult(data) {
+  return {
+    content: [
+      {
+        type: "text",
+        text: typeof data === "string" ? data : JSON.stringify(data, null, 2)
+      }
+    ]
+  };
+}
+function errorResult(err) {
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    isError: true,
+    content: [{ type: "text", text: `Error: ${message}` }]
+  };
+}
+async function withToolErrorHandling(fn) {
+  try {
+    const result = await fn();
+    return textResult(result);
+  } catch (err) {
+    return errorResult(err);
+  }
+}
+function registerAllTools(server, hub, registrars) {
+  for (const registerGroup of registrars) {
+    registerGroup(server, hub);
+  }
+}
+
+// mcp-server/src/tools/status-tools.js
+import { z } from "zod";
+function registerStatusTools(server, hub) {
+  server.tool(
+    "chrome_status",
+    "Check whether the companion Chrome extension is connected, plus current pause/HUD/debugger state.",
+    {},
+    () => withToolErrorHandling(() => hub.getFullStatus())
+  );
+  server.tool(
+    "chrome_detach_debugger",
+    "Detach chrome.debugger from a tab (removes Chrome's debugging infobar after using trusted: true input).",
+    {
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab")
+    },
+    ({ tabId }) => withToolErrorHandling(() => hub.callExtension("detach_debugger", { tabId }))
+  );
+  server.tool(
+    "chrome_set_status",
+    "Update the on-page Chrome HUD status banner and optionally highlight an element to show the user what you are doing or waiting for.",
+    {
+      state: z.enum(["thinking", "working", "waiting_user", "done", "error"]).describe("HUD status badge state"),
+      message: z.string().describe("Status message shown in the Chrome HUD"),
+      uid: z.string().optional().describe("Optional element uid to highlight"),
+      selector: z.string().optional().describe("Optional CSS selector to highlight"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID")
+    },
+    ({ state, message, uid, selector, tabId }) => withToolErrorHandling(
+      () => hub.callExtension("set_status", { state, message, uid, selector, tabId })
+    )
+  );
+}
+
+// mcp-server/src/tools/tab-tools.js
+import { z as z2 } from "zod";
+function registerTabTools(server, hub) {
+  server.tool(
+    "chrome_list_tabs",
+    "List all open tabs in your desktop Chrome browser.",
+    {},
+    () => withToolErrorHandling(() => hub.callExtension("list_tabs"))
+  );
+  server.tool(
+    "chrome_open_tab",
+    "Open a new tab in your desktop Chrome browser, load the URL, and wait for initial load.",
+    {
+      url: z2.string().describe("URL to open (e.g. https://modelscope.cn)"),
+      active: z2.boolean().optional().describe("Bring new tab to foreground (default true)")
+    },
+    ({ url, active }) => withToolErrorHandling(
+      () => hub.callExtension("open_tab", { url, active: active ?? true }, 35e3)
+    )
+  );
+  server.tool(
+    "chrome_navigate",
+    "Navigate an existing Chrome tab (or the current active tab) to a URL and wait for load.",
+    {
+      url: z2.string().describe("Target URL"),
+      tabId: z2.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab")
+    },
+    ({ url, tabId }) => withToolErrorHandling(() => hub.callExtension("navigate", { url, tabId }, 35e3))
+  );
+  server.tool(
+    "chrome_select_tab",
+    "Activate/focus a specific Chrome tab by tabId.",
+    {
+      tabId: z2.number().int().describe("Chrome tab ID from chrome_list_tabs")
+    },
+    ({ tabId }) => withToolErrorHandling(() => hub.callExtension("select_tab", { tabId }))
+  );
+  server.tool(
+    "chrome_close_tab",
+    "Close a Chrome tab by tabId.",
+    {
+      tabId: z2.number().int().describe("Chrome tab ID to close")
+    },
+    ({ tabId }) => withToolErrorHandling(() => hub.callExtension("close_tab", { tabId }))
+  );
+}
+
+// mcp-server/src/tools/inspect-tools.js
+import { z as z3 } from "zod";
+function registerInspectTools(server, hub) {
+  server.tool(
+    "chrome_snapshot",
+    "Capture interactive elements (uid e1, e2...), scrollable containers (uid s1, s2...), page metadata, and visible text excerpt from a Chrome tab.",
+    {
+      tabId: z3.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
+      maxElements: z3.number().int().min(10).max(500).optional().describe("Max interactive elements to return (default 180)"),
+      includeText: z3.boolean().optional().describe("Include visible page text excerpt (default true)")
+    },
+    ({ tabId, maxElements, includeText }) => withToolErrorHandling(
+      () => hub.callExtension("snapshot", {
+        tabId,
+        maxElements: maxElements ?? 180,
+        includeText: includeText ?? true
+      })
+    )
+  );
+  server.tool(
+    "chrome_get_text",
+    "Read visible text from the whole page or a specific CSS selector.",
+    {
+      selector: z3.string().optional().describe("Optional CSS selector to read text from"),
+      maxLength: z3.number().int().min(200).max(5e4).optional().describe("Max characters to return (default 12000)"),
+      tabId: z3.number().int().optional().describe("Optional Chrome tab ID")
+    },
+    ({ selector, maxLength, tabId }) => withToolErrorHandling(
+      () => hub.callExtension("get_text", {
+        selector,
+        maxLength: maxLength ?? 12e3,
+        tabId
+      })
+    )
+  );
+  server.tool(
+    "chrome_screenshot",
+    "Capture a visible screenshot of the Chrome tab, optionally cropped to a uid, CSS selector, or clip box and upscaled for tiny text.",
+    {
+      tabId: z3.number().int().optional().describe("Optional Chrome tab ID"),
+      uid: z3.string().optional().describe("Crop screenshot to this element uid"),
+      selector: z3.string().optional().describe("Crop screenshot to this CSS selector"),
+      clip: z3.object({
+        x: z3.number(),
+        y: z3.number(),
+        width: z3.number().positive(),
+        height: z3.number().positive()
+      }).optional().describe("Explicit viewport CSS pixel crop box"),
+      padding: z3.number().min(0).max(100).optional().describe("Extra pixel padding around cropped element (default 8)"),
+      scale: z3.number().min(1).max(4).optional().describe("Upscale factor for cropped region (default 2 when cropping, 1 for full viewport)"),
+      format: z3.enum(["jpeg", "png"]).optional().describe("Image format (default png when cropping, jpeg for full viewport)"),
+      quality: z3.number().int().min(20).max(100).optional().describe("JPEG quality 20-100 (default 85)"),
+      hideOverlay: z3.boolean().optional().describe("Temporarily hide the HUD overlay during capture (default true when cropping)")
+    },
+    async (params) => {
+      try {
+        const res = await hub.callExtension("screenshot", params);
+        return {
+          content: [
+            {
+              type: "image",
+              data: res.base64,
+              mimeType: res.mimeType
+            },
+            {
+              type: "text",
+              text: JSON.stringify({
+                tabId: res.tabId,
+                title: res.title,
+                url: res.url,
+                cropped: res.cropped,
+                clip: res.clip,
+                scale: res.scale,
+                width: res.width,
+                height: res.height
+              })
+            }
+          ]
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+}
+
+// mcp-server/src/tools/action-tools.js
+import { z as z4 } from "zod";
+var modifierEnum = z4.enum(["ctrl", "shift", "alt", "meta"]);
+function assertClickTargetProvided(params) {
+  if (!params.uid && !params.selector && (params.x === void 0 || params.y === void 0)) {
+    throw new Error("Provide uid, selector, or both x and y coordinates.");
+  }
+}
+function registerActionTools(server, hub) {
+  server.tool(
+    "chrome_click",
+    "Move the HUD cursor to an element or (x, y) viewport coordinates, highlight it, and click with real clientX/clientY coordinates. Supports doubleClick, right/middle button, modifiers, and optional trusted CDP mode.",
+    {
+      uid: z4.string().optional().describe("Element uid from chrome_snapshot (e.g. e12)"),
+      selector: z4.string().optional().describe("CSS selector fallback"),
+      x: z4.number().optional().describe("Viewport X coordinate (useful for Canvas or exact points)"),
+      y: z4.number().optional().describe("Viewport Y coordinate (useful for Canvas or exact points)"),
+      offsetX: z4.number().optional().describe("Horizontal pixel offset from element center"),
+      offsetY: z4.number().optional().describe("Vertical pixel offset from element center"),
+      doubleClick: z4.boolean().optional().describe("Dispatch a double click sequence (detail=1 -> detail=2 -> dblclick)"),
+      clickCount: z4.number().int().min(1).max(3).optional().describe("Number of clicks (1, 2, or 3)"),
+      button: z4.enum(["left", "middle", "right"]).optional().describe("Mouse button (default left)"),
+      modifiers: z4.array(modifierEnum).optional().describe("Optional modifier keys held during click"),
+      trusted: z4.boolean().optional().describe("Use chrome.debugger CDP Input.dispatchMouseEvent for isTrusted=true (shows Chrome debugging bar while attached)"),
+      tabId: z4.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z4.string().optional().describe("Optional short description shown in the on-page HUD")
+    },
+    (params) => withToolErrorHandling(async () => {
+      assertClickTargetProvided(params);
+      return hub.callExtension("click", params);
+    })
+  );
+  server.tool(
+    "chrome_double_click",
+    "Double-click an element or (x, y) viewport coordinates (dispatches detail=1, detail=2, and dblclick).",
+    {
+      uid: z4.string().optional().describe("Element uid from chrome_snapshot"),
+      selector: z4.string().optional().describe("CSS selector fallback"),
+      x: z4.number().optional().describe("Viewport X coordinate"),
+      y: z4.number().optional().describe("Viewport Y coordinate"),
+      offsetX: z4.number().optional().describe("Horizontal offset from element center"),
+      offsetY: z4.number().optional().describe("Vertical offset from element center"),
+      modifiers: z4.array(modifierEnum).optional().describe("Optional modifier keys"),
+      trusted: z4.boolean().optional().describe("Use chrome.debugger CDP input for isTrusted=true"),
+      tabId: z4.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z4.string().optional().describe("Optional short description shown in the on-page HUD")
+    },
+    (params) => withToolErrorHandling(async () => {
+      assertClickTargetProvided(params);
+      return hub.callExtension("double_click", { ...params, doubleClick: true, clickCount: 2 });
+    })
+  );
+  server.tool(
+    "chrome_drag",
+    "Press mouse down at source, smoothly interpolate pointermove/mousemove (and HTML5 drag events) across multiple steps, and release at target.",
+    {
+      fromUid: z4.string().optional().describe("Source element uid from chrome_snapshot"),
+      fromSelector: z4.string().optional().describe("Source CSS selector"),
+      fromX: z4.number().optional().describe("Source viewport X coordinate"),
+      fromY: z4.number().optional().describe("Source viewport Y coordinate"),
+      fromOffsetX: z4.number().optional().describe("Horizontal offset from source center"),
+      fromOffsetY: z4.number().optional().describe("Vertical offset from source center"),
+      toUid: z4.string().optional().describe("Destination element uid from chrome_snapshot"),
+      toSelector: z4.string().optional().describe("Destination CSS selector"),
+      toX: z4.number().optional().describe("Destination viewport X coordinate"),
+      toY: z4.number().optional().describe("Destination viewport Y coordinate"),
+      toOffsetX: z4.number().optional().describe("Horizontal offset from destination center"),
+      toOffsetY: z4.number().optional().describe("Vertical offset from destination center"),
+      offsetX: z4.number().optional().describe("Relative X delta from source point (if toUid/toX omitted)"),
+      offsetY: z4.number().optional().describe("Relative Y delta from source point (if toUid/toX omitted)"),
+      steps: z4.number().int().min(2).max(60).optional().describe("Number of interpolated move steps (default 10)"),
+      durationMs: z4.number().int().min(40).max(3e3).optional().describe("Total drag duration in ms (default 140)"),
+      trusted: z4.boolean().optional().describe("Use chrome.debugger CDP mouse events for isTrusted=true"),
+      tabId: z4.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z4.string().optional().describe("Optional short description shown in the on-page HUD")
+    },
+    (params) => withToolErrorHandling(() => hub.callExtension("drag", params))
+  );
+  server.tool(
+    "chrome_fill",
+    "Visually highlight an input/textarea/contenteditable element and type text into it (works with React/Vue inputs).",
+    {
+      text: z4.string().describe("Text value to enter"),
+      uid: z4.string().optional().describe("Element uid from chrome_snapshot"),
+      selector: z4.string().optional().describe("CSS selector fallback"),
+      clear: z4.boolean().optional().describe("Clear existing value before typing (default true)"),
+      pressEnter: z4.boolean().optional().describe("Dispatch Enter key after typing (default false)"),
+      tabId: z4.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z4.string().optional().describe("Optional short description shown in the on-page HUD")
+    },
+    ({ text, uid, selector, clear, pressEnter, tabId, label }) => withToolErrorHandling(async () => {
+      if (!uid && !selector) {
+        throw new Error("Provide either uid or selector.");
+      }
+      return hub.callExtension("fill", {
+        text,
+        uid,
+        selector,
+        clear: clear ?? true,
+        pressEnter: pressEnter ?? false,
+        tabId,
+        label
+      });
+    })
+  );
+  server.tool(
+    "chrome_select_option",
+    "Select an option in a <select> dropdown by value or visible label text.",
+    {
+      uid: z4.string().optional().describe("Select element uid from chrome_snapshot"),
+      selector: z4.string().optional().describe("CSS selector fallback"),
+      value: z4.string().optional().describe("Option value attribute"),
+      text: z4.string().optional().describe("Option visible text"),
+      tabId: z4.number().int().optional().describe("Optional Chrome tab ID")
+    },
+    ({ uid, selector, value, text, tabId }) => withToolErrorHandling(async () => {
+      if (!uid && !selector) throw new Error("Provide either uid or selector.");
+      if (value === void 0 && text === void 0) throw new Error("Provide value or text.");
+      return hub.callExtension("select_option", { uid, selector, value, text, tabId });
+    })
+  );
+  server.tool(
+    "chrome_press_key",
+    "Dispatch a keyboard key press (with optional modifier keys like ctrl/shift/alt/meta) on an element or document.activeElement.",
+    {
+      key: z4.string().describe("Key name, e.g. Enter, Escape, Tab, ArrowDown, a, c, v"),
+      modifiers: z4.array(modifierEnum).optional().describe("Modifier keys held during key press, e.g. ['ctrl'] or ['ctrl', 'shift']"),
+      uid: z4.string().optional().describe("Optional target element uid"),
+      selector: z4.string().optional().describe("Optional target CSS selector"),
+      trusted: z4.boolean().optional().describe("Use chrome.debugger CDP Input.dispatchKeyEvent for isTrusted=true"),
+      tabId: z4.number().int().optional().describe("Optional Chrome tab ID")
+    },
+    ({ key, modifiers, uid, selector, trusted, tabId }) => withToolErrorHandling(
+      () => hub.callExtension("press_key", { key, modifiers, uid, selector, trusted, tabId })
+    )
+  );
+  server.tool(
+    "chrome_scroll",
+    "Scroll the page, scroll an element into view, or scroll a specific overflow container by pixels (using containerUid or containerSelector).",
+    {
+      direction: z4.enum(["down", "up", "top", "bottom", "left", "right"]).optional().describe("Scroll direction (default down)"),
+      amount: z4.number().int().min(20).max(1e4).optional().describe("Pixels to scroll for up/down/left/right (default 600)"),
+      containerUid: z4.string().optional().describe("Scrollable container uid from chrome_snapshot (e.g. s1 or e5)"),
+      containerSelector: z4.string().optional().describe("CSS selector for an internal scrollable container"),
+      uid: z4.string().optional().describe("Scroll a specific target element uid into view"),
+      selector: z4.string().optional().describe("Scroll a specific CSS selector into view"),
+      tabId: z4.number().int().optional().describe("Optional Chrome tab ID")
+    },
+    (params) => withToolErrorHandling(
+      () => hub.callExtension("scroll", {
+        direction: params.direction ?? "down",
+        amount: params.amount ?? 600,
+        containerUid: params.containerUid,
+        containerSelector: params.containerSelector,
+        uid: params.uid,
+        selector: params.selector,
+        tabId: params.tabId
+      })
+    )
+  );
+  server.tool(
+    "chrome_wait",
+    "Wait for text or a CSS selector to appear on the page, or wait a fixed duration.",
+    {
+      text: z4.string().optional().describe("Wait until visible page text includes this substring"),
+      selector: z4.string().optional().describe("Wait until this CSS selector exists in the DOM"),
+      ms: z4.number().int().min(100).max(3e4).optional().describe("Timeout or fixed sleep in milliseconds (default 8000 if text/selector given, else 1000)"),
+      tabId: z4.number().int().optional().describe("Optional Chrome tab ID")
+    },
+    ({ text, selector, ms, tabId }) => withToolErrorHandling(() => {
+      const timeoutMs = ms ?? (text || selector ? 8e3 : 1e3);
+      return hub.callExtension("wait", { text, selector, ms: timeoutMs, tabId }, timeoutMs + 5e3);
+    })
+  );
+  server.tool(
+    "chrome_batch",
+    "Execute a sequence of browser actions (click, double_click, drag, fill, press_key, scroll, wait, navigate, snapshot, set_status) in a single MCP round-trip to minimize latency.",
+    {
+      actions: z4.array(
+        z4.object({
+          action: z4.enum([
+            "navigate",
+            "click",
+            "double_click",
+            "drag",
+            "fill",
+            "select_option",
+            "press_key",
+            "scroll",
+            "wait",
+            "snapshot",
+            "get_text",
+            "set_status"
+          ]),
+          params: z4.record(z4.any()).optional()
+        })
+      ).min(1).max(30).describe("Ordered list of actions to execute sequentially"),
+      tabId: z4.number().int().optional().describe("Default tabId applied to steps that omit tabId"),
+      stopOnError: z4.boolean().optional().describe("Stop immediately on first step error (default true)")
+    },
+    ({ actions, tabId, stopOnError }) => withToolErrorHandling(
+      () => hub.callExtension("batch", { actions, tabId, stopOnError: stopOnError ?? true }, 6e4)
+    )
+  );
+}
+
+// mcp-server/src/index.js
+function isDaemonMode(argv) {
+  return argv.includes("--daemon") || argv.includes("--hub-only");
+}
+async function main() {
+  const hub = new BridgeHubManager(BRIDGE_CONFIG);
+  hub.start();
+  const shutdown = async () => {
+    await hub.stop();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  if (isDaemonMode(process.argv.slice(2))) {
+    console.error("[chrome-agent-bridge] \u8FD0\u884C\u4E8E\u7EAF\u5B88\u62A4\u6A21\u5F0F (--daemon)");
+    return;
+  }
+  const server = new McpServer({
+    name: BRIDGE_CONFIG.serverName,
+    version: BRIDGE_CONFIG.serverVersion
+  });
+  registerAllTools(server, hub, [
+    registerStatusTools,
+    registerTabTools,
+    registerInspectTools,
+    registerActionTools
+  ]);
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  console.error("[chrome-agent-bridge] MCP stdio \u901A\u9053\u5DF2\u8FDE\u63A5");
+}
+main().catch((err) => {
+  console.error("[chrome-agent-bridge] \u542F\u52A8\u81F4\u547D\u9519\u8BEF:", err);
+  process.exit(1);
+});

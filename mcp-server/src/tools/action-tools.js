@@ -1,0 +1,244 @@
+/**
+ * 页面交互与批处理类 MCP 工具模块
+ * 包含：chrome_click、chrome_double_click、chrome_drag、chrome_fill、
+ *      chrome_select_option、chrome_press_key、chrome_scroll、chrome_wait、chrome_batch。
+ */
+
+import { z } from "zod";
+import { withToolErrorHandling } from "./registry.js";
+
+/** 通用组合修饰键枚举定义 */
+const modifierEnum = z.enum(["ctrl", "shift", "alt", "meta"]);
+
+/**
+ * 校验点击类参数必须至少提供 uid、selector 或成对的 (x, y) 坐标
+ * @param {Record<string, any>} params 工具入参
+ */
+function assertClickTargetProvided(params) {
+  if (!params.uid && !params.selector && (params.x === undefined || params.y === undefined)) {
+    throw new Error("Provide uid, selector, or both x and y coordinates.");
+  }
+}
+
+/**
+ * 注册页面交互控制与批处理执行类工具
+ * @param {import("@modelcontextprotocol/sdk/server/mcp.js").McpServer} server MCP 服务实例
+ * @param {import("../bridge/ws-hub.js").BridgeHubManager} hub 桥接管理实例
+ */
+export function registerActionTools(server, hub) {
+  server.tool(
+    "chrome_click",
+    "Move the HUD cursor to an element or (x, y) viewport coordinates, highlight it, and click with real clientX/clientY coordinates. Supports doubleClick, right/middle button, modifiers, and optional trusted CDP mode.",
+    {
+      uid: z.string().optional().describe("Element uid from chrome_snapshot (e.g. e12)"),
+      selector: z.string().optional().describe("CSS selector fallback"),
+      x: z.number().optional().describe("Viewport X coordinate (useful for Canvas or exact points)"),
+      y: z.number().optional().describe("Viewport Y coordinate (useful for Canvas or exact points)"),
+      offsetX: z.number().optional().describe("Horizontal pixel offset from element center"),
+      offsetY: z.number().optional().describe("Vertical pixel offset from element center"),
+      doubleClick: z.boolean().optional().describe("Dispatch a double click sequence (detail=1 -> detail=2 -> dblclick)"),
+      clickCount: z.number().int().min(1).max(3).optional().describe("Number of clicks (1, 2, or 3)"),
+      button: z.enum(["left", "middle", "right"]).optional().describe("Mouse button (default left)"),
+      modifiers: z.array(modifierEnum).optional().describe("Optional modifier keys held during click"),
+      trusted: z.boolean().optional().describe("Use chrome.debugger CDP Input.dispatchMouseEvent for isTrusted=true (shows Chrome debugging bar while attached)"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z.string().optional().describe("Optional short description shown in the on-page HUD"),
+    },
+    (params) =>
+      withToolErrorHandling(async () => {
+        assertClickTargetProvided(params);
+        return hub.callExtension("click", params);
+      })
+  );
+
+  server.tool(
+    "chrome_double_click",
+    "Double-click an element or (x, y) viewport coordinates (dispatches detail=1, detail=2, and dblclick).",
+    {
+      uid: z.string().optional().describe("Element uid from chrome_snapshot"),
+      selector: z.string().optional().describe("CSS selector fallback"),
+      x: z.number().optional().describe("Viewport X coordinate"),
+      y: z.number().optional().describe("Viewport Y coordinate"),
+      offsetX: z.number().optional().describe("Horizontal offset from element center"),
+      offsetY: z.number().optional().describe("Vertical offset from element center"),
+      modifiers: z.array(modifierEnum).optional().describe("Optional modifier keys"),
+      trusted: z.boolean().optional().describe("Use chrome.debugger CDP input for isTrusted=true"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z.string().optional().describe("Optional short description shown in the on-page HUD"),
+    },
+    (params) =>
+      withToolErrorHandling(async () => {
+        assertClickTargetProvided(params);
+        return hub.callExtension("double_click", { ...params, doubleClick: true, clickCount: 2 });
+      })
+  );
+
+  server.tool(
+    "chrome_drag",
+    "Press mouse down at source, smoothly interpolate pointermove/mousemove (and HTML5 drag events) across multiple steps, and release at target.",
+    {
+      fromUid: z.string().optional().describe("Source element uid from chrome_snapshot"),
+      fromSelector: z.string().optional().describe("Source CSS selector"),
+      fromX: z.number().optional().describe("Source viewport X coordinate"),
+      fromY: z.number().optional().describe("Source viewport Y coordinate"),
+      fromOffsetX: z.number().optional().describe("Horizontal offset from source center"),
+      fromOffsetY: z.number().optional().describe("Vertical offset from source center"),
+      toUid: z.string().optional().describe("Destination element uid from chrome_snapshot"),
+      toSelector: z.string().optional().describe("Destination CSS selector"),
+      toX: z.number().optional().describe("Destination viewport X coordinate"),
+      toY: z.number().optional().describe("Destination viewport Y coordinate"),
+      toOffsetX: z.number().optional().describe("Horizontal offset from destination center"),
+      toOffsetY: z.number().optional().describe("Vertical offset from destination center"),
+      offsetX: z.number().optional().describe("Relative X delta from source point (if toUid/toX omitted)"),
+      offsetY: z.number().optional().describe("Relative Y delta from source point (if toUid/toX omitted)"),
+      steps: z.number().int().min(2).max(60).optional().describe("Number of interpolated move steps (default 10)"),
+      durationMs: z.number().int().min(40).max(3000).optional().describe("Total drag duration in ms (default 140)"),
+      trusted: z.boolean().optional().describe("Use chrome.debugger CDP mouse events for isTrusted=true"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z.string().optional().describe("Optional short description shown in the on-page HUD"),
+    },
+    (params) => withToolErrorHandling(() => hub.callExtension("drag", params))
+  );
+
+  server.tool(
+    "chrome_fill",
+    "Visually highlight an input/textarea/contenteditable element and type text into it (works with React/Vue inputs).",
+    {
+      text: z.string().describe("Text value to enter"),
+      uid: z.string().optional().describe("Element uid from chrome_snapshot"),
+      selector: z.string().optional().describe("CSS selector fallback"),
+      clear: z.boolean().optional().describe("Clear existing value before typing (default true)"),
+      pressEnter: z.boolean().optional().describe("Dispatch Enter key after typing (default false)"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z.string().optional().describe("Optional short description shown in the on-page HUD"),
+    },
+    ({ text, uid, selector, clear, pressEnter, tabId, label }) =>
+      withToolErrorHandling(async () => {
+        if (!uid && !selector) {
+          throw new Error("Provide either uid or selector.");
+        }
+        return hub.callExtension("fill", {
+          text,
+          uid,
+          selector,
+          clear: clear ?? true,
+          pressEnter: pressEnter ?? false,
+          tabId,
+          label,
+        });
+      })
+  );
+
+  server.tool(
+    "chrome_select_option",
+    "Select an option in a <select> dropdown by value or visible label text.",
+    {
+      uid: z.string().optional().describe("Select element uid from chrome_snapshot"),
+      selector: z.string().optional().describe("CSS selector fallback"),
+      value: z.string().optional().describe("Option value attribute"),
+      text: z.string().optional().describe("Option visible text"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+    },
+    ({ uid, selector, value, text, tabId }) =>
+      withToolErrorHandling(async () => {
+        if (!uid && !selector) throw new Error("Provide either uid or selector.");
+        if (value === undefined && text === undefined) throw new Error("Provide value or text.");
+        return hub.callExtension("select_option", { uid, selector, value, text, tabId });
+      })
+  );
+
+  server.tool(
+    "chrome_press_key",
+    "Dispatch a keyboard key press (with optional modifier keys like ctrl/shift/alt/meta) on an element or document.activeElement.",
+    {
+      key: z.string().describe("Key name, e.g. Enter, Escape, Tab, ArrowDown, a, c, v"),
+      modifiers: z.array(modifierEnum).optional().describe("Modifier keys held during key press, e.g. ['ctrl'] or ['ctrl', 'shift']"),
+      uid: z.string().optional().describe("Optional target element uid"),
+      selector: z.string().optional().describe("Optional target CSS selector"),
+      trusted: z.boolean().optional().describe("Use chrome.debugger CDP Input.dispatchKeyEvent for isTrusted=true"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+    },
+    ({ key, modifiers, uid, selector, trusted, tabId }) =>
+      withToolErrorHandling(() =>
+        hub.callExtension("press_key", { key, modifiers, uid, selector, trusted, tabId })
+      )
+  );
+
+  server.tool(
+    "chrome_scroll",
+    "Scroll the page, scroll an element into view, or scroll a specific overflow container by pixels (using containerUid or containerSelector).",
+    {
+      direction: z.enum(["down", "up", "top", "bottom", "left", "right"]).optional().describe("Scroll direction (default down)"),
+      amount: z.number().int().min(20).max(10000).optional().describe("Pixels to scroll for up/down/left/right (default 600)"),
+      containerUid: z.string().optional().describe("Scrollable container uid from chrome_snapshot (e.g. s1 or e5)"),
+      containerSelector: z.string().optional().describe("CSS selector for an internal scrollable container"),
+      uid: z.string().optional().describe("Scroll a specific target element uid into view"),
+      selector: z.string().optional().describe("Scroll a specific CSS selector into view"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+    },
+    (params) =>
+      withToolErrorHandling(() =>
+        hub.callExtension("scroll", {
+          direction: params.direction ?? "down",
+          amount: params.amount ?? 600,
+          containerUid: params.containerUid,
+          containerSelector: params.containerSelector,
+          uid: params.uid,
+          selector: params.selector,
+          tabId: params.tabId,
+        })
+      )
+  );
+
+  server.tool(
+    "chrome_wait",
+    "Wait for text or a CSS selector to appear on the page, or wait a fixed duration.",
+    {
+      text: z.string().optional().describe("Wait until visible page text includes this substring"),
+      selector: z.string().optional().describe("Wait until this CSS selector exists in the DOM"),
+      ms: z.number().int().min(100).max(30000).optional().describe("Timeout or fixed sleep in milliseconds (default 8000 if text/selector given, else 1000)"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+    },
+    ({ text, selector, ms, tabId }) =>
+      withToolErrorHandling(() => {
+        const timeoutMs = ms ?? (text || selector ? 8000 : 1000);
+        return hub.callExtension("wait", { text, selector, ms: timeoutMs, tabId }, timeoutMs + 5000);
+      })
+  );
+
+  server.tool(
+    "chrome_batch",
+    "Execute a sequence of browser actions (click, double_click, drag, fill, press_key, scroll, wait, navigate, snapshot, set_status) in a single MCP round-trip to minimize latency.",
+    {
+      actions: z
+        .array(
+          z.object({
+            action: z.enum([
+              "navigate",
+              "click",
+              "double_click",
+              "drag",
+              "fill",
+              "select_option",
+              "press_key",
+              "scroll",
+              "wait",
+              "snapshot",
+              "get_text",
+              "set_status",
+            ]),
+            params: z.record(z.any()).optional(),
+          })
+        )
+        .min(1)
+        .max(30)
+        .describe("Ordered list of actions to execute sequentially"),
+      tabId: z.number().int().optional().describe("Default tabId applied to steps that omit tabId"),
+      stopOnError: z.boolean().optional().describe("Stop immediately on first step error (default true)"),
+    },
+    ({ actions, tabId, stopOnError }) =>
+      withToolErrorHandling(() =>
+        hub.callExtension("batch", { actions, tabId, stopOnError: stopOnError ?? true }, 60000)
+      )
+  );
+}

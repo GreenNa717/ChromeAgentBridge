@@ -2,134 +2,62 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <title>Antigravity Chrome Bridge</title>
-  <style>
-    body {
-      margin: 0;
-      padding: 14px;
-      width: 315px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-      background: #0f172a;
-      color: #f8fafc;
-      font-size: 13px;
-    }
-    .header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 12px;
-    }
-    .title {
-      font-weight: 700;
-      font-size: 14px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: #64748b;
-    }
-    .dot.on { background: #22c55e; box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
-    .dot.paused { background: #f59e0b; box-shadow: 0 0 8px rgba(245, 158, 11, 0.7); }
-    .card {
-      background: #1e293b;
-      border: 1px solid #334155;
-      border-radius: 8px;
-      padding: 10px;
-      margin-bottom: 10px;
-    }
-    .label {
-      font-size: 11px;
-      color: #94a3b8;
-      margin-bottom: 6px;
-    }
-    .status-text {
-      color: #e2e8f0;
-      font-size: 12px;
-      line-height: 1.4;
-      word-break: break-word;
-    }
-    .row {
-      display: flex;
-      gap: 6px;
-    }
-    input[type="text"] {
-      flex: 1;
-      background: #0f172a;
-      border: 1px solid #475569;
-      color: #f8fafc;
-      border-radius: 6px;
-      padding: 6px 8px;
-      font-size: 12px;
-    }
-    button {
-      border: 1px solid #475569;
-      background: #334155;
-      color: #f8fafc;
-      border-radius: 6px;
-      padding: 6px 10px;
-      font-size: 12px;
-      cursor: pointer;
-    }
-    button:hover { background: #475569; }
-    button.primary { background: #6d28d9; border-color: #7c3aed; }
-    button.primary:hover { background: #7c3aed; }
-    button.warn { background: #b45309; border-color: #d97706; }
-    button.good { background: #15803d; border-color: #16a34a; }
-    button.active-dock { background: #2563eb; border-color: #3b82f6; }
-    .dock-group {
-      display: grid;
-      grid-template-columns: 1fr 1fr 1fr;
-      gap: 6px;
-    }
-    .grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 6px;
-    }
-  </style>
+  <title>ChromeAgentBridge</title>
+  <link rel="stylesheet" href="popup.css" />
 </head>
-<body>
-  <div class="header">
+<body data-theme="dark">
+  <header class="header">
     <div class="title">
       <span id="dot" class="dot"></span>
-      <span>Antigravity Chrome Bridge</span>
+      <span>ChromeAgentBridge</span>
     </div>
-    <span id="badgeText" style="font-size:11px;color:#94a3b8;">离线</span>
-  </div>
+    <span id="badgeText" class="badge-text">未连接</span>
+  </header>
 
-  <div class="card">
+  <section class="card">
     <div class="label">当前状态</div>
     <div id="statusMsg" class="status-text">加载中...</div>
-  </div>
+  </section>
 
-  <div class="card">
-    <div class="label">状态栏停靠位置（自动为页面预留空间，不遮挡操作）</div>
+  <section class="card">
+    <div class="label">状态栏停靠位置</div>
     <div class="dock-group">
-      <button id="dockBottomBtn" data-dock="bottom">⬇ 底部</button>
-      <button id="dockTopBtn" data-dock="top">⬆ 顶部</button>
-      <button id="dockRightBtn" data-dock="right">➡ 右侧栏</button>
+      <button id="dockBottomBtn" data-dock="bottom" type="button">底部</button>
+      <button id="dockTopBtn" data-dock="top" type="button">顶部</button>
+      <button id="dockRightBtn" data-dock="right" type="button">右侧栏</button>
     </div>
-  </div>
+  </section>
 
-  <div class="card">
+  <section class="card">
+    <div class="label">界面外观与强调色</div>
+    <div class="theme-group">
+      <button id="themeDarkBtn" data-theme-choice="dark" type="button">深色主题</button>
+      <button id="themeLightBtn" data-theme-choice="light" type="button">浅色主题</button>
+    </div>
+    <div class="accent-row">
+      <button class="accent-swatch" data-accent="#2563eb" style="background:#2563eb;" title="蓝色" type="button"></button>
+      <button class="accent-swatch" data-accent="#0f766e" style="background:#0f766e;" title="青色" type="button"></button>
+      <button class="accent-swatch" data-accent="#4f46e5" style="background:#4f46e5;" title="靛蓝" type="button"></button>
+      <button class="accent-swatch" data-accent="#b45309" style="background:#b45309;" title="琥珀" type="button"></button>
+      <input id="customAccentInput" type="color" value="#2563eb" title="自定义强调色" />
+    </div>
+  </section>
+
+  <section class="card">
     <div class="label">本地 MCP WebSocket 地址</div>
     <div class="row">
       <input id="wsUrlInput" type="text" value="ws://127.0.0.1:18923" />
-      <button id="saveWsBtn" class="primary">连接</button>
+      <button id="saveWsBtn" class="primary" type="button">连接</button>
     </div>
-  </div>
+  </section>
 
-  <div class="grid">
-    <button id="pauseBtn" class="warn">⏸ 暂停操控</button>
-    <button id="hudBtn">👁 隐藏状态栏</button>
-    <button id="testHudBtn">✨ 测试高亮与光标</button>
-    <button id="clearLogsBtn">🗑 清空日志</button>
-  </div>
+  <section class="grid">
+    <button id="pauseBtn" class="warn" type="button">暂停操控</button>
+    <button id="hudBtn" type="button">隐藏状态栏</button>
+    <button id="testHudBtn" type="button">测试定位框</button>
+    <button id="clearLogsBtn" type="button">清空日志</button>
+  </section>
 
-  <script src="popup.js"></script>
+  <script src="dist/popup.js"></script>
 </body>
 </html>

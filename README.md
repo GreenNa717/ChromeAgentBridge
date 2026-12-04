@@ -1,19 +1,25 @@
-# Antigravity Chrome Bridge (路线二：插件直连 + 可视化 HUD)
+# ChromeAgentBridge
 
-通过 **本地 WebSocket MCP Server (`mcp-server/`)** 与 **Chrome Manifest V3 扩展 (`extension/`)** 直连你的日常桌面 Chrome：
+通过 **本地 WebSocket MCP 后端 (`mcp-server/`)**、**Chrome Manifest V3 扩展 (`extension/`)** 与 **轻量级 Windows 托盘程序 (`desktop-tray/` → `dist/ChromeAgentBridge.exe`)** 直连你的日常桌面 Chrome：
 
-- **无需开启 `chrome://inspect/#remote-debugging`**，彻底告别每次“Allow remote debugging”确认弹窗。
-- **直接复用你日常 Chrome 的全部登录态和 Cookie**。
-- **页面内实时可视化观察**：
-  - 虚拟指针移动 + 点击波纹动画
-  - 目标元素发光高亮框 + 操作类型标签（如 `CLICK · 登录 / 注册`、`FILL · 搜索框`）
-  - 右下角可拖拽 **状态浮窗 (HUD)**：显示连接状态、当前步骤、最近动作时间线，以及一键 **⏸ 暂停接管 / ▶ 继续**、折叠、隐藏按钮。
+- **无需开启 `chrome://inspect/#remote-debugging`**，直接复用日常 Chrome 的全部登录态和 Cookie，不抢占宿主桌面鼠标键盘焦点。
+- **页面内简洁可视化**：虚拟光标、实线元素定位框、可自定义主题与强调色的停靠状态栏（HUD），支持一键暂停接管 / 恢复。
+- **Windows 搜索与托盘守护**：构建生成的 `dist/ChromeAgentBridge.exe` 自动注册到 Windows 开始菜单（可在 Windows 搜索直接搜到 `ChromeAgentBridge`），支持后台守护、关闭隐藏到托盘及完全退出。
 
-## 安装与使用步骤
+## 目录结构
 
-1. 在你的桌面 Chrome 打开 `chrome://extensions/`
-2. 打开右上角 **开发者模式 (Developer mode)**
-3. 点击 **加载已解压的扩展程序 (Load unpacked)**，选择目录：
-   `D:\02-Dev-File\VibeCodingProject\ChromeAgentBridge\extension`
-4. 确认扩展图标徽标显示绿色 `ON`（如果之前打开过网页，刷新一下该网页即可看到右下角 HUD 浮窗，也可点扩展图标里的 **✨ 测试高亮浮窗**）。
-5. 在 Antigravity 左侧 **Customizations → Installed → MCP Servers** 中刷新/重启 `chrome-agent-bridge`（或新开一个对话）。
+- `mcp-server/`：后端 MCP 服务与 WebSocket Hub/Peer 中继（源码 `src/`，编译产物 `dist/index.js`）
+- `extension/`：前端 Chrome 扩展（存储层 `src/storage/`、后台 `src/background/`、页面脚本 `src/content/`、弹窗 `src/popup/` + `popup.html`/`popup.css`，编译产物 `dist/`）
+- `desktop-tray/`：原生轻量 Windows 托盘程序 C# 源码（编译产物 `dist/ChromeAgentBridge.exe`）
+- `scripts/build.mjs`：一键编译前后端并打包 `.exe` 与注册开始菜单快捷方式
+
+## 构建与使用
+
+1. **编译前后端并打包 Windows `.exe`**：
+   ```bash
+   npm run build
+   ```
+2. **加载 Chrome 扩展**：
+   - Chrome 打开 `chrome://extensions/` → 开启 **开发者模式** → **加载已解压的扩展程序**，选择 `extension/` 目录。
+3. **启动托盘或连接 MCP**：
+   - 可直接在 Windows 搜索输入 `ChromeAgentBridge` 打开托盘程序守护本地服务，或由 Antigravity / IDE 通过 `node mcp-server/index.js` 自动启动。

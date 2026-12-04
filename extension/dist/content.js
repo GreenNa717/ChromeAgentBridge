@@ -1,0 +1,1717 @@
+(() => {
+  // extension/src/content/theme.js
+  var BAR_HEIGHT = 40;
+  var SIDEBAR_WIDTH = 280;
+  var HUD_THEME_PRESETS = {
+    dark: {
+      bg: "#0f172a",
+      surface: "#1e293b",
+      border: "#334155",
+      text: "#f8fafc",
+      muted: "#94a3b8",
+      btnBg: "#1e293b",
+      btnHover: "#334155"
+    },
+    light: {
+      bg: "#ffffff",
+      surface: "#f8fafc",
+      border: "#cbd5e1",
+      text: "#0f172a",
+      muted: "#475569",
+      btnBg: "#f1f5f9",
+      btnHover: "#e2e8f0"
+    }
+  };
+  function buildHudStylesheet() {
+    return `
+    :host {
+      all: initial;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --agy-bg: ${HUD_THEME_PRESETS.dark.bg};
+      --agy-surface: ${HUD_THEME_PRESETS.dark.surface};
+      --agy-border: ${HUD_THEME_PRESETS.dark.border};
+      --agy-text: ${HUD_THEME_PRESETS.dark.text};
+      --agy-muted: ${HUD_THEME_PRESETS.dark.muted};
+      --agy-btn-bg: ${HUD_THEME_PRESETS.dark.btnBg};
+      --agy-btn-hover: ${HUD_THEME_PRESETS.dark.btnHover};
+      --agy-accent: #2563eb;
+    }
+    * { box-sizing: border-box; }
+
+    /* \u57FA\u7840\u5143\u7D20\u5B9A\u4F4D\u6846\uFF08\u7B80\u6D01\u5B9E\u7EBF\u8FB9\u6846\uFF0C\u65E0\u9713\u8679\u70AB\u5149\u7279\u6548\uFF09 */
+    #agy-highlight {
+      position: fixed;
+      pointer-events: none;
+      border: 2px solid var(--agy-accent);
+      border-radius: 6px;
+      background: rgba(37, 99, 235, 0.08);
+      opacity: 0;
+      transition: opacity 100ms ease;
+    }
+    #agy-highlight.visible { opacity: 1; }
+
+    #agy-highlight-badge {
+      position: absolute;
+      left: 0;
+      top: -24px;
+      background: var(--agy-accent);
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1;
+      padding: 4px 8px;
+      border-radius: 4px;
+      white-space: nowrap;
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: center;
+    }
+
+    /* \u6301\u4E45\u865A\u62DF\u5149\u6807\uFF08\u7B80\u6D01\u63D0\u793A\uFF0C\u65E0\u6295\u5F71\u70AB\u5149\uFF09 */
+    #agy-cursor {
+      position: fixed;
+      top: 0;
+      left: 0;
+      pointer-events: none;
+      opacity: 0;
+      transform: translate3d(120px, 120px, 0);
+      transition: transform 140ms ease-out, opacity 120ms ease;
+      display: flex;
+      align-items: flex-start;
+      gap: 4px;
+    }
+    #agy-cursor.dragging { transition: none; }
+    #agy-cursor.visible { opacity: 1; }
+    #agy-cursor.paused { opacity: 0.72; }
+
+    #agy-cursor-tag {
+      margin-top: 14px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      background: var(--agy-bg);
+      border: 1px solid var(--agy-border);
+      color: var(--agy-text);
+      font-size: 10px;
+      font-weight: 600;
+      white-space: nowrap;
+      max-width: 180px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: center;
+    }
+    #agy-cursor.paused #agy-cursor-tag {
+      border-color: #d97706;
+      color: #d97706;
+    }
+
+    /* \u505C\u9760\u72B6\u6001\u680F / \u4FA7\u680F */
+    #agy-hud {
+      position: fixed;
+      pointer-events: auto;
+      background: var(--agy-bg);
+      color: var(--agy-text);
+      font-size: 12px;
+      display: flex;
+      z-index: 2147483647;
+    }
+    #agy-hud.hidden { display: none; }
+
+    #agy-hud.dock-bottom {
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: ${BAR_HEIGHT}px;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      gap: 12px;
+      border-top: 1px solid var(--agy-border);
+    }
+
+    #agy-hud.dock-top {
+      left: 0;
+      right: 0;
+      top: 0;
+      height: ${BAR_HEIGHT}px;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      gap: 12px;
+      border-bottom: 1px solid var(--agy-border);
+    }
+
+    #agy-hud.dock-right {
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: ${SIDEBAR_WIDTH}px;
+      flex-direction: column;
+      align-items: stretch;
+      border-left: 1px solid var(--agy-border);
+    }
+
+    #agy-hud-main {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+      flex: 1;
+    }
+    #agy-hud.dock-right #agy-hud-main {
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      flex: 0 0 auto;
+      padding: 14px;
+      border-bottom: 1px solid var(--agy-border);
+      gap: 8px;
+    }
+
+    .agy-title-wrap {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--agy-text);
+      flex-shrink: 0;
+    }
+
+    .agy-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #64748b;
+      flex-shrink: 0;
+    }
+    .agy-dot.idle { background: #16a34a; }
+    .agy-dot.working, .agy-dot.thinking { background: var(--agy-accent); }
+    .agy-dot.done { background: #0284c7; }
+    .agy-dot.paused { background: #d97706; }
+    .agy-dot.error { background: #dc2626; }
+    .agy-dot.offline { background: #64748b; }
+
+    #agy-current-msg {
+      font-size: 12px;
+      color: var(--agy-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+    #agy-hud.dock-right #agy-current-msg {
+      white-space: normal;
+      word-break: break-word;
+      line-height: 1.5;
+      text-align: center;
+    }
+
+    .agy-actions {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    #agy-hud.dock-right .agy-actions {
+      padding: 12px;
+      border-bottom: 1px solid var(--agy-border);
+      flex-wrap: wrap;
+    }
+
+    .agy-btn {
+      border: 1px solid var(--agy-border);
+      background: var(--agy-btn-bg);
+      color: var(--agy-text);
+      font-size: 11px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      line-height: 1.2;
+      white-space: nowrap;
+      text-align: center;
+    }
+    .agy-btn:hover { background: var(--agy-btn-hover); }
+    .agy-btn.pause { border-color: #d97706; color: #d97706; }
+    .agy-btn.resume { border-color: #16a34a; color: #16a34a; }
+
+    #agy-log-panel {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 12px 14px;
+      overflow-y: auto;
+    }
+    #agy-hud.dock-right #agy-log-panel {
+      display: flex;
+      flex: 1;
+    }
+    #agy-hud.dock-bottom #agy-log-panel.open {
+      display: flex;
+      position: fixed;
+      right: 14px;
+      bottom: ${BAR_HEIGHT + 8}px;
+      width: 360px;
+      max-height: 240px;
+      background: var(--agy-bg);
+      border: 1px solid var(--agy-border);
+      border-radius: 8px;
+    }
+    #agy-hud.dock-top #agy-log-panel.open {
+      display: flex;
+      position: fixed;
+      right: 14px;
+      top: ${BAR_HEIGHT + 8}px;
+      width: 360px;
+      max-height: 240px;
+      background: var(--agy-bg);
+      border: 1px solid var(--agy-border);
+      border-radius: 8px;
+    }
+
+    .agy-log-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--agy-muted);
+      margin-bottom: 4px;
+    }
+
+    .agy-log-item {
+      display: flex;
+      gap: 8px;
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--agy-text);
+    }
+    .agy-log-ts {
+      color: var(--agy-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      flex-shrink: 0;
+    }
+    .agy-log-text { word-break: break-word; }
+  `;
+  }
+
+  // extension/src/content/hud.js
+  var CURSOR_POS_KEY = "__agy_bridge_cursor_pos__";
+  var HudOverlayController = class {
+    /**
+     * 初始化宿主 DOM 与 Shadow DOM 节点结构
+     */
+    constructor() {
+      this.highlightTimer = null;
+      this.logsDrawerOpen = false;
+      this.currentDock = "bottom";
+      this.lastHudState = null;
+      this.host = document.createElement("div");
+      this.host.id = "agy-chrome-bridge-host";
+      this.host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;margin:0;padding:0;border:0;";
+      this.pageOffsetStyle = document.createElement("style");
+      this.pageOffsetStyle.id = "agy-chrome-bridge-offset-style";
+      this.shadow = this.host.attachShadow({ mode: "open" });
+      this.shadow.innerHTML = `
+      <style>${buildHudStylesheet()}</style>
+
+      <div id="agy-highlight">
+        <div id="agy-highlight-badge">BRIDGE</div>
+      </div>
+
+      <div id="agy-cursor">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+          <path d="M4 2L20 11.5L12.6 13.7L9.5 21L4 2Z" fill="#2563eb" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>
+        </svg>
+        <div id="agy-cursor-tag">\u5F85\u547D</div>
+      </div>
+
+      <div id="agy-hud" class="dock-bottom">
+        <div id="agy-hud-main">
+          <div class="agy-title-wrap">
+            <span id="agy-dot" class="agy-dot offline"></span>
+            <span id="agy-title-text">ChromeBridge \xB7 \u672A\u8FDE\u63A5</span>
+          </div>
+          <div id="agy-current-msg">\u7B49\u5F85\u8FDE\u63A5\u672C\u5730 MCP \u670D\u52A1...</div>
+        </div>
+
+        <div class="agy-actions">
+          <button id="agy-dock-btn" class="agy-btn" title="\u5207\u6362\u505C\u9760\u4F4D\u7F6E\uFF08\u5E95\u90E8 / \u9876\u90E8 / \u53F3\u4FA7\uFF09">\u5E95\u90E8</button>
+          <button id="agy-logs-btn" class="agy-btn" title="\u5C55\u5F00/\u6536\u8D77\u64CD\u4F5C\u65E5\u5FD7">\u65E5\u5FD7</button>
+          <button id="agy-pause-btn" class="agy-btn pause" title="\u6682\u505C/\u6062\u590D AI \u64CD\u63A7">\u6682\u505C</button>
+          <button id="agy-hide-btn" class="agy-btn" title="\u9690\u85CF\u72B6\u6001\u680F\uFF08\u53EF\u5728\u6269\u5C55\u56FE\u6807\u91CD\u65B0\u6253\u5F00\uFF09">\u9690\u85CF</button>
+        </div>
+
+        <div id="agy-log-panel">
+          <div class="agy-log-header">
+            <span>\u64CD\u4F5C\u65F6\u95F4\u7EBF</span>
+            <button id="agy-clear-btn" class="agy-btn" style="padding:2px 8px;font-size:10px;">\u6E05\u7A7A</button>
+          </div>
+          <div id="agy-log-list"></div>
+        </div>
+      </div>
+    `;
+      this.highlightEl = this.shadow.getElementById("agy-highlight");
+      this.highlightBadgeEl = this.shadow.getElementById("agy-highlight-badge");
+      this.cursorEl = this.shadow.getElementById("agy-cursor");
+      this.cursorTagEl = this.shadow.getElementById("agy-cursor-tag");
+      this.cursorPathEl = this.shadow.querySelector("#agy-cursor path");
+      this.hudEl = this.shadow.getElementById("agy-hud");
+      this.dotEl = this.shadow.getElementById("agy-dot");
+      this.titleTextEl = this.shadow.getElementById("agy-title-text");
+      this.currentMsgEl = this.shadow.getElementById("agy-current-msg");
+      this.dockBtnEl = this.shadow.getElementById("agy-dock-btn");
+      this.logsBtnEl = this.shadow.getElementById("agy-logs-btn");
+      this.pauseBtnEl = this.shadow.getElementById("agy-pause-btn");
+      this.hideBtnEl = this.shadow.getElementById("agy-hide-btn");
+      this.logPanelEl = this.shadow.getElementById("agy-log-panel");
+      this.logListEl = this.shadow.getElementById("agy-log-list");
+      this.clearBtnEl = this.shadow.getElementById("agy-clear-btn");
+      this.mountHost();
+      this.restoreCursorPosition();
+      this.bindUiEvents();
+    }
+    /**
+     * 将样式占位节点与 Shadow DOM 宿主挂载到当前页面
+     */
+    mountHost() {
+      const head = document.head || document.documentElement;
+      if (head && !this.pageOffsetStyle.isConnected) {
+        head.appendChild(this.pageOffsetStyle);
+      }
+      const parent = document.documentElement || document.body;
+      if (parent && !this.host.isConnected) {
+        parent.appendChild(this.host);
+      }
+    }
+    /**
+     * 绑定 HUD 按钮交互与存储增量同步事件
+     */
+    bindUiEvents() {
+      this.dockBtnEl.addEventListener("click", () => {
+        const order = ["bottom", "top", "right"];
+        const nextDock = order[(order.indexOf(this.currentDock) + 1) % order.length];
+        this.logsDrawerOpen = false;
+        this.logPanelEl.classList.remove("open");
+        chrome.runtime.sendMessage(
+          { type: "hud_set_dock", dock: nextDock },
+          (s) => this.renderState(s)
+        );
+      });
+      this.logsBtnEl.addEventListener("click", () => {
+        this.logsDrawerOpen = !this.logsDrawerOpen;
+        this.logPanelEl.classList.toggle("open", this.logsDrawerOpen);
+      });
+      this.pauseBtnEl.addEventListener("click", () => {
+        chrome.runtime.sendMessage({ type: "hud_toggle_pause" }, (s) => this.renderState(s));
+      });
+      this.hideBtnEl.addEventListener("click", () => {
+        this.logsDrawerOpen = false;
+        this.logPanelEl.classList.remove("open");
+        chrome.runtime.sendMessage(
+          { type: "hud_set_visibility", visible: false },
+          (s) => this.renderState(s)
+        );
+      });
+      this.clearBtnEl.addEventListener("click", () => {
+        chrome.runtime.sendMessage({ type: "hud_clear_logs" }, (s) => this.renderState(s));
+      });
+      chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
+        if (!chrome.runtime.lastError && state) {
+          this.renderState(state);
+        }
+      });
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== "local") return;
+        if (!this.lastHudState) {
+          chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
+            if (!chrome.runtime.lastError && state) this.renderState(state);
+          });
+          return;
+        }
+        const keys = [
+          "connected",
+          "paused",
+          "hudVisible",
+          "hudDock",
+          "hudTheme",
+          "hudAccent",
+          "hudState",
+          "hudMessage",
+          "actionLog"
+        ];
+        let dirty = false;
+        const next = { ...this.lastHudState };
+        for (const k of keys) {
+          if (changes[k] && "newValue" in changes[k]) {
+            next[k] = changes[k].newValue;
+            dirty = true;
+          }
+        }
+        if (dirty) this.renderState(next);
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
+            if (!chrome.runtime.lastError && state) this.renderState(state);
+          });
+        }
+      });
+    }
+    /**
+     * 为页面根元素注入内边距，避免停靠栏遮挡网页本身按钮
+     * @param {boolean} visible HUD 是否显示
+     * @param {"bottom" | "top" | "right"} dock 停靠方向
+     */
+    applyPageOffset(visible, dock) {
+      if (!visible) {
+        this.pageOffsetStyle.textContent = "";
+        return;
+      }
+      if (dock === "top") {
+        this.pageOffsetStyle.textContent = `html { padding-top: ${BAR_HEIGHT}px !important; box-sizing: border-box !important; }`;
+      } else if (dock === "right") {
+        this.pageOffsetStyle.textContent = `html { padding-right: ${SIDEBAR_WIDTH}px !important; box-sizing: border-box !important; }`;
+      } else {
+        this.pageOffsetStyle.textContent = `html { padding-bottom: ${BAR_HEIGHT}px !important; box-sizing: border-box !important; }`;
+      }
+    }
+    /**
+     * 应用自定义主题配色到 Shadow DOM CSS 变量
+     * @param {"dark" | "light"} theme 主题模式
+     * @param {string} accent 强调色 HEX
+     */
+    applyTheme(theme, accent) {
+      const preset = HUD_THEME_PRESETS[theme === "light" ? "light" : "dark"];
+      const safeAccent = typeof accent === "string" && /^#[0-9a-fA-F]{6}$/.test(accent) ? accent : "#2563eb";
+      this.host.style.setProperty("--agy-bg", preset.bg);
+      this.host.style.setProperty("--agy-surface", preset.surface);
+      this.host.style.setProperty("--agy-border", preset.border);
+      this.host.style.setProperty("--agy-text", preset.text);
+      this.host.style.setProperty("--agy-muted", preset.muted);
+      this.host.style.setProperty("--agy-btn-bg", preset.btnBg);
+      this.host.style.setProperty("--agy-btn-hover", preset.btnHover);
+      this.host.style.setProperty("--agy-accent", safeAccent);
+      if (this.cursorPathEl) {
+        this.cursorPathEl.setAttribute("fill", safeAccent);
+      }
+    }
+    /**
+     * 从 sessionStorage 恢复虚拟光标上次坐标
+     */
+    restoreCursorPosition() {
+      let x = 120;
+      let y = 120;
+      try {
+        const saved = sessionStorage.getItem(CURSOR_POS_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (typeof parsed.x === "number" && typeof parsed.y === "number") {
+            x = Math.max(8, Math.min(window.innerWidth - 40, parsed.x));
+            y = Math.max(8, Math.min(window.innerHeight - 40, parsed.y));
+          }
+        }
+      } catch {
+      }
+      this.cursorEl.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+    }
+    /**
+     * 保存虚拟光标当前视口坐标到 sessionStorage
+     * @param {number} x 横坐标
+     * @param {number} y 纵坐标
+     */
+    saveCursorPosition(x, y) {
+      try {
+        sessionStorage.setItem(CURSOR_POS_KEY, JSON.stringify({ x: Math.round(x), y: Math.round(y) }));
+      } catch {
+      }
+    }
+    /**
+     * 根据最新状态快照重新渲染 HUD 状态栏与日志列表
+     * @param {Record<string, any>} state 状态对象
+     */
+    renderState(state) {
+      if (!state) return;
+      this.lastHudState = { ...state };
+      this.mountHost();
+      this.applyTheme(state.hudTheme, state.hudAccent);
+      const visible = state.hudVisible !== false;
+      this.currentDock = state.hudDock === "top" || state.hudDock === "right" ? state.hudDock : "bottom";
+      this.hudEl.classList.toggle("hidden", !visible);
+      this.hudEl.classList.remove("dock-bottom", "dock-top", "dock-right");
+      this.hudEl.classList.add(`dock-${this.currentDock}`);
+      this.applyPageOffset(visible, this.currentDock);
+      const dockLabels = { bottom: "\u5E95\u90E8", top: "\u9876\u90E8", right: "\u53F3\u4FA7" };
+      this.dockBtnEl.textContent = dockLabels[this.currentDock];
+      this.logsBtnEl.style.display = this.currentDock === "right" ? "none" : "inline-block";
+      let dotClass = "offline";
+      let statusLabel = "\u672A\u8FDE\u63A5";
+      if (state.paused) {
+        dotClass = "paused";
+        statusLabel = "\u5DF2\u6682\u505C";
+      } else if (!state.connected) {
+        dotClass = "offline";
+        statusLabel = "\u672A\u8FDE\u63A5";
+      } else if (state.hudState === "working" || state.hudState === "thinking") {
+        dotClass = state.hudState;
+        statusLabel = "\u64CD\u63A7\u4E2D";
+      } else if (state.hudState === "waiting_user") {
+        dotClass = "paused";
+        statusLabel = "\u7B49\u5F85\u4EBA\u5DE5";
+      } else if (state.hudState === "error") {
+        dotClass = "error";
+        statusLabel = "\u5F02\u5E38";
+      } else {
+        dotClass = "idle";
+        statusLabel = "\u5DF2\u8FDE\u63A5";
+      }
+      this.dotEl.className = `agy-dot ${dotClass}`;
+      this.titleTextEl.textContent = `ChromeBridge \xB7 ${statusLabel}`;
+      const showCursor = Boolean(state.connected) && visible;
+      this.cursorEl.classList.toggle("visible", showCursor);
+      this.cursorEl.classList.toggle("paused", Boolean(state.paused));
+      if (state.paused) {
+        this.cursorTagEl.textContent = "\u5DF2\u6682\u505C";
+      } else if (state.hudState === "working" || state.hudState === "thinking") {
+        this.cursorTagEl.textContent = (state.hudMessage || "\u64CD\u63A7\u4E2D").slice(0, 24);
+      } else {
+        this.cursorTagEl.textContent = "\u5F85\u547D";
+      }
+      if (state.paused) {
+        this.pauseBtnEl.textContent = "\u7EE7\u7EED";
+        this.pauseBtnEl.className = "agy-btn resume";
+      } else {
+        this.pauseBtnEl.textContent = "\u6682\u505C";
+        this.pauseBtnEl.className = "agy-btn pause";
+      }
+      this.currentMsgEl.textContent = state.hudMessage || "\u5F85\u547D\u4E2D";
+      this.currentMsgEl.title = state.hudMessage || "";
+      const logs = Array.isArray(state.actionLog) ? state.actionLog.slice(0, 12) : [];
+      this.logListEl.innerHTML = "";
+      if (logs.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "agy-log-item";
+        empty.textContent = "\u6682\u65E0\u64CD\u4F5C\u8BB0\u5F55";
+        this.logListEl.appendChild(empty);
+        return;
+      }
+      for (const item of logs) {
+        const row = document.createElement("div");
+        row.className = "agy-log-item";
+        const tsSpan = document.createElement("span");
+        tsSpan.className = "agy-log-ts";
+        tsSpan.textContent = item.ts || "";
+        const textSpan = document.createElement("span");
+        textSpan.className = "agy-log-text";
+        textSpan.textContent = item.text || "";
+        row.appendChild(tsSpan);
+        row.appendChild(textSpan);
+        this.logListEl.appendChild(row);
+      }
+    }
+    /**
+     * 移动页面内持久虚拟光标到指定视口坐标
+     * @param {number} x 视口 X 坐标
+     * @param {number} y 视口 Y 坐标
+     * @param {string} [tagText] 光标旁状态标签文本
+     * @param {boolean} [immediate=false] 是否关闭过渡动画立即定位（拖拽插值时使用）
+     */
+    moveCursorTo(x, y, tagText, immediate = false) {
+      this.mountHost();
+      this.cursorEl.classList.toggle("dragging", immediate);
+      this.cursorEl.classList.add("visible");
+      this.cursorEl.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+      if (tagText) {
+        this.cursorTagEl.textContent = tagText.slice(0, 26);
+      }
+      this.saveCursorPosition(x, y);
+    }
+    /**
+     * 在目标元素周围展示简洁定位框与操作标签
+     * @param {Element} el 目标 DOM 元素
+     * @param {string} badgeText 标签文字
+     * @param {number} [durationMs=1800] 显示持续时间
+     * @returns {DOMRect | null} 元素矩形框
+     */
+    highlightElement(el, badgeText, durationMs = 1800) {
+      if (!el || !el.getBoundingClientRect) return null;
+      this.mountHost();
+      const rect = el.getBoundingClientRect();
+      const pad = 3;
+      this.highlightEl.style.left = `${Math.max(0, rect.left - pad)}px`;
+      this.highlightEl.style.top = `${Math.max(0, rect.top - pad)}px`;
+      this.highlightEl.style.width = `${Math.max(12, rect.width + pad * 2)}px`;
+      this.highlightEl.style.height = `${Math.max(12, rect.height + pad * 2)}px`;
+      this.highlightBadgeEl.textContent = badgeText || el.tagName.toLowerCase();
+      if (rect.top < 36) {
+        this.highlightBadgeEl.style.top = `${rect.height + pad * 2 + 4}px`;
+      } else {
+        this.highlightBadgeEl.style.top = "-24px";
+      }
+      this.highlightEl.classList.add("visible");
+      if (this.highlightTimer) clearTimeout(this.highlightTimer);
+      this.highlightTimer = setTimeout(() => {
+        this.highlightEl.classList.remove("visible");
+      }, durationMs);
+      return rect;
+    }
+    /**
+     * 隐藏或恢复整个 HUD 宿主层（截图裁剪时调用），隐藏后等待一帧重绘保证截图干净
+     * @param {boolean} hidden 是否隐藏
+     * @returns {Promise<void>}
+     */
+    async setOverlayHidden(hidden) {
+      this.host.style.display = hidden ? "none" : "block";
+      if (hidden) {
+        await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+      }
+    }
+  };
+
+  // extension/src/content/snapshot.js
+  var SnapshotCollector = class {
+    /**
+     * 创建快照采集器实例
+     * @param {Element} overlayHost HUD 宿主根节点（采集时需排除其内部元素）
+     */
+    constructor(overlayHost) {
+      this.overlayHost = overlayHost;
+      this.uidRegistry = /* @__PURE__ */ new Map();
+    }
+    /**
+     * 检测元素在页面上是否可见，同时返回其布局矩形与计算样式避免重复计算
+     * @param {Element} el 待检测元素
+     * @returns {{ rect: DOMRect, style: CSSStyleDeclaration } | null} 不可见时返回 null
+     */
+    getVisibleRect(el) {
+      if (!el || !(el instanceof Element)) return null;
+      if (this.overlayHost.contains(el) || el === this.overlayHost) return null;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 1 || rect.height <= 1) return null;
+      const style = window.getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+        return null;
+      }
+      return { rect, style };
+    }
+    /**
+     * 提取元素最易读的标签描述，用于日志和提示气泡
+     * @param {Element | null} el DOM 元素
+     * @returns {string} 截断后的可读名称
+     */
+    getElementLabel(el) {
+      if (!el) return "element";
+      const aria = el.getAttribute?.("aria-label") || el.getAttribute?.("title") || "";
+      const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+      const placeholder = el.getAttribute?.("placeholder") || "";
+      const value = typeof el.value === "string" ? el.value : "";
+      return (aria || text || placeholder || value || el.tagName?.toLowerCase() || "element").slice(
+        0,
+        80
+      );
+    }
+    /**
+     * 根据 uid 或 CSS 选择器解析页面上的存活 DOM 元素
+     * @param {{ uid?: string, selector?: string }} target 定位参数
+     * @returns {Element} 解析到的 DOM 元素
+     */
+    resolveTarget({ uid, selector }) {
+      if (uid) {
+        const el = this.uidRegistry.get(uid);
+        if (el && el.isConnected) return el;
+        throw new Error(`Element uid "${uid}" is no longer on the page. Run chrome_snapshot again.`);
+      }
+      if (selector) {
+        const el = document.querySelector(selector);
+        if (el) return el;
+        throw new Error(`No element matched selector: ${selector}`);
+      }
+      throw new Error("Missing uid or selector.");
+    }
+    /**
+     * 查找页面内具备局部滚动能力且尺寸有效的容器
+     * @param {number} [limit=12] 最大返回数量
+     * @returns {Array<Record<string, any>>} 滚动容器描述列表
+     */
+    findScrollableContainers(limit = 12) {
+      const containers = [];
+      const all = document.querySelectorAll("div, main, section, aside, ul, ol, table, tbody");
+      let idx = 0;
+      for (const el of all) {
+        if (containers.length >= limit) break;
+        if (el.clientHeight <= 0 && el.clientWidth <= 0) continue;
+        const mayScrollY = el.scrollHeight > el.clientHeight + 4;
+        const mayScrollX = el.scrollWidth > el.clientWidth + 4;
+        if (!mayScrollY && !mayScrollX) continue;
+        const vis = this.getVisibleRect(el);
+        if (!vis) continue;
+        const { rect, style } = vis;
+        const oy = style.overflowY;
+        const ox = style.overflowX;
+        const canScrollY = mayScrollY && (oy === "auto" || oy === "scroll" || oy === "overlay");
+        const canScrollX = mayScrollX && (ox === "auto" || ox === "scroll" || ox === "overlay");
+        if (!canScrollY && !canScrollX) continue;
+        idx += 1;
+        const uid = `s${idx}`;
+        this.uidRegistry.set(uid, el);
+        containers.push({
+          uid,
+          tag: el.tagName.toLowerCase(),
+          id: el.id || void 0,
+          className: typeof el.className === "string" ? el.className.trim().slice(0, 80) || void 0 : void 0,
+          scrollTop: Math.round(el.scrollTop),
+          scrollHeight: Math.round(el.scrollHeight),
+          clientHeight: Math.round(el.clientHeight),
+          scrollLeft: Math.round(el.scrollLeft),
+          scrollWidth: Math.round(el.scrollWidth),
+          clientWidth: Math.round(el.clientWidth),
+          rect: {
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            w: Math.round(rect.width),
+            h: Math.round(rect.height)
+          }
+        });
+      }
+      return containers;
+    }
+    /**
+     * 采集当前页面完整交互快照
+     * @param {{ maxElements?: number, includeText?: boolean }} [options] 采集配置
+     * @returns {Record<string, any>} 页面元数据、元素表、滚动容器表与文本摘要
+     */
+    takeSnapshot({ maxElements = 180, includeText = true } = {}) {
+      this.uidRegistry.clear();
+      const standardSelector = [
+        "a[href]",
+        "button",
+        "input:not([type='hidden'])",
+        "textarea",
+        "select",
+        "[role='button']",
+        "[role='link']",
+        "[role='textbox']",
+        "[role='combobox']",
+        "[role='tab']",
+        "[role='menuitem']",
+        "[role='slider']",
+        "[draggable='true']",
+        "[contenteditable='true']",
+        "[tabindex]:not([tabindex='-1'])",
+        "canvas"
+      ].join(",");
+      const dropSelector = "[class*='drop-target'],[class*='dropzone'],[aria-dropeffect]";
+      const combinedSelector = `${standardSelector},[class*='drag']:not([class*='dragon']),${dropSelector}`;
+      const candidates = document.querySelectorAll(combinedSelector);
+      const elements = [];
+      let counter = 0;
+      for (const el of candidates) {
+        if (elements.length >= maxElements) break;
+        const vis = this.getVisibleRect(el);
+        if (!vis) continue;
+        const { rect, style } = vis;
+        const isStandardInteractive = el.matches(standardSelector);
+        const isGrabCursor = style.cursor === "grab" || style.cursor === "grabbing" || style.cursor === "move";
+        const isDropTarget = el.matches(dropSelector);
+        if (!isStandardInteractive && !isGrabCursor && !isDropTarget) continue;
+        counter += 1;
+        const uid = `e${counter}`;
+        this.uidRegistry.set(uid, el);
+        const item = {
+          uid,
+          tag: el.tagName.toLowerCase(),
+          text: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80)
+        };
+        const role = el.getAttribute("role");
+        if (role) item.role = role;
+        const ariaLabel = el.getAttribute("aria-label");
+        if (ariaLabel) item.ariaLabel = ariaLabel.slice(0, 80);
+        const placeholder = el.getAttribute("placeholder");
+        if (placeholder) item.placeholder = placeholder.slice(0, 60);
+        const type = el.getAttribute("type");
+        if (type) item.type = type;
+        const name = el.getAttribute("name");
+        if (name) item.name = name;
+        if (el.getAttribute("draggable") === "true" || isGrabCursor) item.draggable = true;
+        if (isDropTarget) item.dropTarget = true;
+        if (el.tagName === "A" && el.getAttribute("href")) {
+          item.href = el.getAttribute("href").slice(0, 120);
+        }
+        if ("value" in el && typeof el.value === "string" && el.value) {
+          item.value = el.type === "password" ? "***" : el.value.slice(0, 60);
+        }
+        if (el.disabled) item.disabled = true;
+        item.rect = {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          w: Math.round(rect.width),
+          h: Math.round(rect.height)
+        };
+        elements.push(item);
+      }
+      const scrollableContainers = this.findScrollableContainers(12);
+      const result = {
+        title: document.title,
+        url: location.href,
+        viewport: {
+          width: window.innerWidth,
+          height: window.innerHeight,
+          devicePixelRatio: window.devicePixelRatio || 1,
+          scrollX: Math.round(window.scrollX),
+          scrollY: Math.round(window.scrollY),
+          scrollHeight: document.documentElement.scrollHeight
+        },
+        elements,
+        scrollableContainers
+      };
+      if (includeText) {
+        result.textExcerpt = (document.body?.innerText || "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 4e3);
+      }
+      return result;
+    }
+  };
+
+  // extension/src/content/dom-actions.js
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  function isInViewport(rect) {
+    return rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.left >= 0 && rect.bottom <= window.innerHeight && rect.right <= window.innerWidth;
+  }
+  function ensureInViewport(el) {
+    const rect = el.getBoundingClientRect();
+    if (!isInViewport(rect)) {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      return el.getBoundingClientRect();
+    }
+    return rect;
+  }
+  function parseModifiers(modifiers = []) {
+    const set = new Set((modifiers || []).map((m) => String(m).toLowerCase()));
+    return {
+      ctrlKey: set.has("ctrl") || set.has("control"),
+      shiftKey: set.has("shift"),
+      altKey: set.has("alt") || set.has("option"),
+      metaKey: set.has("meta") || set.has("cmd") || set.has("command")
+    };
+  }
+  function makeMouseEventInit(cx, cy, extra = {}) {
+    return {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX: cx,
+      clientY: cy,
+      screenX: Math.round(window.screenX + cx),
+      screenY: Math.round(window.screenY + cy),
+      button: extra.button ?? 0,
+      buttons: extra.buttons ?? 0,
+      detail: extra.detail ?? 1,
+      ctrlKey: Boolean(extra.ctrlKey),
+      shiftKey: Boolean(extra.shiftKey),
+      altKey: Boolean(extra.altKey),
+      metaKey: Boolean(extra.metaKey)
+    };
+  }
+  function makePointerEventInit(cx, cy, extra = {}) {
+    return {
+      ...makeMouseEventInit(cx, cy, extra),
+      pointerId: 1,
+      pointerType: "mouse",
+      isPrimary: true,
+      width: 1,
+      height: 1,
+      pressure: extra.buttons ? 0.5 : 0
+    };
+  }
+  function buttonNameToCode(button = "left") {
+    if (button === "right") return { code: 2, mask: 2 };
+    if (button === "middle") return { code: 1, mask: 4 };
+    return { code: 0, mask: 1 };
+  }
+  function buildKeyInit(key, modFlags) {
+    const keyCodeMap = {
+      Enter: 13,
+      Tab: 9,
+      Escape: 27,
+      Backspace: 8,
+      Delete: 46,
+      ArrowUp: 38,
+      ArrowDown: 40,
+      ArrowLeft: 37,
+      ArrowRight: 39,
+      Home: 36,
+      End: 35,
+      PageUp: 33,
+      PageDown: 34,
+      " ": 32,
+      Space: 32
+    };
+    const keyCode = keyCodeMap[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+    return {
+      key: key === "Space" ? " " : key,
+      code: key.length === 1 && /[a-zA-Z]/.test(key) ? `Key${key.toUpperCase()}` : key,
+      keyCode,
+      which: keyCode,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      ...modFlags
+    };
+  }
+  function setNativeValue(el, value) {
+    if (el.isContentEditable) {
+      el.textContent = value;
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
+    if (descriptor && descriptor.set) {
+      descriptor.set.call(el, value);
+    } else {
+      el.value = value;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  function dispatchClickSequence(el, cx, cy, detail, buttonInfo, modFlags) {
+    el.dispatchEvent(
+      new PointerEvent(
+        "pointerdown",
+        makePointerEventInit(cx, cy, {
+          button: buttonInfo.code,
+          buttons: buttonInfo.mask,
+          detail,
+          ...modFlags
+        })
+      )
+    );
+    el.dispatchEvent(
+      new MouseEvent(
+        "mousedown",
+        makeMouseEventInit(cx, cy, {
+          button: buttonInfo.code,
+          buttons: buttonInfo.mask,
+          detail,
+          ...modFlags
+        })
+      )
+    );
+    if (detail === 1 && typeof el.focus === "function") {
+      el.focus({ preventScroll: true });
+    }
+    el.dispatchEvent(
+      new PointerEvent(
+        "pointerup",
+        makePointerEventInit(cx, cy, {
+          button: buttonInfo.code,
+          buttons: 0,
+          detail,
+          ...modFlags
+        })
+      )
+    );
+    el.dispatchEvent(
+      new MouseEvent(
+        "mouseup",
+        makeMouseEventInit(cx, cy, {
+          button: buttonInfo.code,
+          buttons: 0,
+          detail,
+          ...modFlags
+        })
+      )
+    );
+    if (buttonInfo.code === 2) {
+      const ctxEv = new MouseEvent(
+        "contextmenu",
+        makeMouseEventInit(cx, cy, {
+          button: 2,
+          buttons: 0,
+          detail,
+          ...modFlags
+        })
+      );
+      el.dispatchEvent(ctxEv);
+      return { defaultPrevented: ctxEv.defaultPrevented };
+    }
+    const clickEv = new MouseEvent(
+      "click",
+      makeMouseEventInit(cx, cy, {
+        button: buttonInfo.code,
+        buttons: 0,
+        detail,
+        ...modFlags
+      })
+    );
+    el.dispatchEvent(clickEv);
+    return { defaultPrevented: clickEv.defaultPrevented };
+  }
+  async function handleAnchorFallback(el, prevHref, defaultPrevented) {
+    if (defaultPrevented) return;
+    const anchor = el.closest?.("a[href]");
+    if (!anchor) return;
+    const rawHref = anchor.getAttribute("href") || "";
+    if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) return;
+    await Promise.resolve();
+    if (location.href !== prevHref) return;
+    if (anchor.target === "_blank") {
+      window.open(anchor.href, "_blank", "noopener");
+    } else {
+      location.assign(anchor.href);
+    }
+  }
+  var DomActionExecutor = class {
+    /**
+     * 构造执行器实例并注册内置动作处理器
+     * @param {import("./hud.js").HudOverlayController} hud HUD 控制器
+     * @param {import("./snapshot.js").SnapshotCollector} snapshot 快照采集器
+     */
+    constructor(hud, snapshot) {
+      this.hud = hud;
+      this.snapshot = snapshot;
+      this.inBatchMode = false;
+      this.handlers = {};
+      this.registerBuiltinHandlers();
+    }
+    /**
+     * 切换批处理静默加速标志
+     * @param {boolean} active 是否处于 batch 中
+     */
+    setBatchMode(active) {
+      this.inBatchMode = Boolean(active);
+    }
+    /**
+     * 注册自定义或内置 DOM 动作处理器
+     * @param {string} name 动作名称
+     * @param {(params: Record<string, any>) => Promise<any> | any} fn 动作处理函数
+     */
+    registerAction(name, fn) {
+      this.handlers[name] = fn;
+    }
+    /**
+     * 执行指定 DOM 动作
+     * @param {string} action 动作名称
+     * @param {Record<string, any>} [params={}] 动作参数
+     * @returns {Promise<any>}
+     */
+    async execute(action, params = {}) {
+      const handler = this.handlers[action];
+      if (!handler) {
+        throw new Error(`Unsupported DOM action: ${action}`);
+      }
+      return handler(params);
+    }
+    /**
+     * 将目标滚动到视口内、展示高亮框并移动虚拟光标
+     * @param {Element} el 目标元素
+     * @param {string} badge 提示标签
+     * @param {number} [offsetX=0] 横向偏移
+     * @param {number} [offsetY=0] 纵向偏移
+     * @returns {Promise<{ cx: number, cy: number, rect: DOMRect | null }>}
+     */
+    async focusAndHighlight(el, badge, offsetX = 0, offsetY = 0) {
+      ensureInViewport(el);
+      const rect = this.hud.highlightElement(el, badge);
+      if (rect) {
+        const cx = rect.left + rect.width / 2 + offsetX;
+        const cy = rect.top + rect.height / 2 + offsetY;
+        this.hud.moveCursorTo(cx, cy, badge);
+        if (!this.inBatchMode) await sleep(12);
+        return { cx, cy, rect };
+      }
+      return { cx: 0, cy: 0, rect: null };
+    }
+    /**
+     * 解析点击目标并定位最终视口坐标
+     * @param {Record<string, any>} params 点击参数
+     * @returns {Promise<{ el: Element, cx: number, cy: number, label: string }>}
+     */
+    async resolveClickPoint(params) {
+      if (params.uid || params.selector) {
+        const el = this.snapshot.resolveTarget(params);
+        const label = params.label || this.snapshot.getElementLabel(el);
+        const badge = `${params.doubleClick || params.clickCount === 2 ? "DBLCLICK" : "CLICK"} \xB7 ${label}`;
+        const { cx, cy } = await this.focusAndHighlight(
+          el,
+          badge,
+          params.offsetX || 0,
+          params.offsetY || 0
+        );
+        return { el, cx, cy, label };
+      }
+      if (typeof params.x === "number" && typeof params.y === "number") {
+        const cx = params.x;
+        const cy = params.y;
+        const el = document.elementFromPoint(cx, cy) || document.body;
+        const label = params.label || `${this.snapshot.getElementLabel(el)} (${Math.round(cx)},${Math.round(cy)})`;
+        if (el && el !== document.body) {
+          this.hud.highlightElement(el, `CLICK \xB7 ${label}`);
+        }
+        this.hud.moveCursorTo(cx, cy, `CLICK \xB7 ${label}`);
+        if (!this.inBatchMode) await sleep(12);
+        return { el, cx, cy, label };
+      }
+      throw new Error("Provide uid, selector, or (x, y) coordinates.");
+    }
+    /**
+     * 解析拖拽起点与终点坐标及对应元素
+     * @param {Record<string, any>} params 拖拽参数
+     * @returns {{ sourceEl: Element, targetEl: Element, sx: number, sy: number, tx: number, ty: number }}
+     */
+    resolveDragEndpoints(params) {
+      let sourceEl;
+      let sx;
+      let sy;
+      if (params.fromUid || params.fromSelector) {
+        sourceEl = this.snapshot.resolveTarget({ uid: params.fromUid, selector: params.fromSelector });
+        const sRect = ensureInViewport(sourceEl);
+        sx = sRect.left + sRect.width / 2 + (params.fromOffsetX || 0);
+        sy = sRect.top + sRect.height / 2 + (params.fromOffsetY || 0);
+        this.hud.highlightElement(
+          sourceEl,
+          `DRAG \xB7 ${params.label || this.snapshot.getElementLabel(sourceEl)}`
+        );
+      } else if (typeof params.fromX === "number" && typeof params.fromY === "number") {
+        sx = params.fromX;
+        sy = params.fromY;
+        sourceEl = document.elementFromPoint(sx, sy) || document.body;
+      } else {
+        throw new Error("Provide fromUid, fromSelector, or (fromX, fromY).");
+      }
+      let targetEl = null;
+      let tx;
+      let ty;
+      if (params.toUid || params.toSelector) {
+        targetEl = this.snapshot.resolveTarget({ uid: params.toUid, selector: params.toSelector });
+        const tRect = targetEl.getBoundingClientRect();
+        tx = tRect.left + tRect.width / 2 + (params.toOffsetX || 0);
+        ty = tRect.top + tRect.height / 2 + (params.toOffsetY || 0);
+      } else if (typeof params.toX === "number" && typeof params.toY === "number") {
+        tx = params.toX;
+        ty = params.toY;
+        targetEl = document.elementFromPoint(tx, ty) || document.body;
+      } else if (typeof params.offsetX === "number" || typeof params.offsetY === "number") {
+        tx = sx + (params.offsetX || 0);
+        ty = sy + (params.offsetY || 0);
+        targetEl = document.elementFromPoint(tx, ty) || document.body;
+      } else {
+        throw new Error("Provide toUid, toSelector, (toX, toY), or (offsetX, offsetY).");
+      }
+      return { sourceEl, targetEl, sx, sy, tx, ty };
+    }
+    /**
+     * 统一注册全部内置 DOM 动作处理器
+     */
+    registerBuiltinHandlers() {
+      this.registerAction("snapshot", (params) => this.snapshot.takeSnapshot(params));
+      this.registerAction("get_rect", (params) => {
+        let rect;
+        if (params.uid || params.selector) {
+          const el = this.snapshot.resolveTarget(params);
+          rect = ensureInViewport(el);
+        } else if (params.clip) {
+          rect = params.clip;
+        } else {
+          throw new Error("Provide uid, selector, or clip.");
+        }
+        const pad = typeof params.padding === "number" ? params.padding : 8;
+        const left = Math.max(0, Math.floor((rect.left ?? rect.x) - pad));
+        const top = Math.max(0, Math.floor((rect.top ?? rect.y) - pad));
+        const right = Math.min(
+          window.innerWidth,
+          Math.ceil((rect.left ?? rect.x) + rect.width + pad)
+        );
+        const bottom = Math.min(
+          window.innerHeight,
+          Math.ceil((rect.top ?? rect.y) + rect.height + pad)
+        );
+        return {
+          x: left,
+          y: top,
+          width: Math.max(1, right - left),
+          height: Math.max(1, bottom - top),
+          dpr: window.devicePixelRatio || 1
+        };
+      });
+      this.registerAction("set_overlay_hidden", async (params) => {
+        await this.hud.setOverlayHidden(Boolean(params.hidden));
+        return { hidden: Boolean(params.hidden) };
+      });
+      this.registerAction("prepare_click", async (params) => {
+        const { el, cx, cy, label } = await this.resolveClickPoint(params);
+        return { cx, cy, label, tag: el.tagName.toLowerCase() };
+      });
+      const clickHandler = async (params, forceDouble = false) => {
+        const isDbl = forceDouble || Boolean(params.doubleClick) || params.clickCount === 2;
+        const count = isDbl ? 2 : Math.max(1, Math.min(3, params.clickCount || 1));
+        const buttonInfo = buttonNameToCode(params.button || "left");
+        const modFlags = parseModifiers(params.modifiers);
+        const { el, cx, cy, label } = await this.resolveClickPoint({ ...params, doubleClick: isDbl });
+        const prevHref = location.href;
+        let lastDefaultPrevented = false;
+        el.dispatchEvent(new PointerEvent("pointerover", makePointerEventInit(cx, cy, modFlags)));
+        el.dispatchEvent(new MouseEvent("mouseover", makeMouseEventInit(cx, cy, modFlags)));
+        for (let i = 1; i <= count; i += 1) {
+          const res = dispatchClickSequence(el, cx, cy, i, buttonInfo, modFlags);
+          lastDefaultPrevented = res.defaultPrevented;
+          if (i < count) {
+            await sleep(8);
+          }
+        }
+        if (isDbl && buttonInfo.code === 0) {
+          el.dispatchEvent(
+            new MouseEvent(
+              "dblclick",
+              makeMouseEventInit(cx, cy, {
+                button: 0,
+                buttons: 0,
+                detail: 2,
+                ...modFlags
+              })
+            )
+          );
+        }
+        if (count === 1 && buttonInfo.code === 0) {
+          await handleAnchorFallback(el, prevHref, lastDefaultPrevented);
+        }
+        return {
+          clicked: true,
+          doubleClick: isDbl,
+          clickCount: count,
+          button: params.button || "left",
+          label,
+          tag: el.tagName.toLowerCase(),
+          clientX: Math.round(cx * 100) / 100,
+          clientY: Math.round(cy * 100) / 100,
+          url: location.href
+        };
+      };
+      this.registerAction("click", (params) => clickHandler(params, false));
+      this.registerAction("double_click", (params) => clickHandler(params, true));
+      this.registerAction("prepare_drag", (params) => {
+        const { sourceEl, targetEl, sx, sy, tx, ty } = this.resolveDragEndpoints(params);
+        this.hud.moveCursorTo(
+          sx,
+          sy,
+          `DRAG \xB7 ${params.label || this.snapshot.getElementLabel(sourceEl)}`
+        );
+        return {
+          sx,
+          sy,
+          tx,
+          ty,
+          sourceLabel: this.snapshot.getElementLabel(sourceEl),
+          targetLabel: this.snapshot.getElementLabel(targetEl)
+        };
+      });
+      this.registerAction("drag", async (params) => {
+        const steps = Math.max(2, Math.min(60, params.steps ?? 10));
+        const durationMs = Math.max(40, Math.min(3e3, params.durationMs ?? 140));
+        const { sourceEl, targetEl, sx, sy, tx, ty } = this.resolveDragEndpoints(params);
+        this.hud.moveCursorTo(
+          sx,
+          sy,
+          `DRAG \xB7 ${params.label || this.snapshot.getElementLabel(sourceEl)}`,
+          true
+        );
+        sourceEl.dispatchEvent(new PointerEvent("pointerover", makePointerEventInit(sx, sy)));
+        sourceEl.dispatchEvent(new MouseEvent("mouseover", makeMouseEventInit(sx, sy)));
+        sourceEl.dispatchEvent(
+          new PointerEvent("pointerdown", makePointerEventInit(sx, sy, { button: 0, buttons: 1 }))
+        );
+        sourceEl.dispatchEvent(
+          new MouseEvent("mousedown", makeMouseEventInit(sx, sy, { button: 0, buttons: 1 }))
+        );
+        const isHtml5Drag = sourceEl.getAttribute?.("draggable") === "true" || sourceEl.draggable === true;
+        let dataTransfer = null;
+        if (isHtml5Drag && typeof DataTransfer === "function") {
+          try {
+            dataTransfer = new DataTransfer();
+            sourceEl.dispatchEvent(
+              new DragEvent("dragstart", {
+                bubbles: true,
+                cancelable: true,
+                clientX: sx,
+                clientY: sy,
+                dataTransfer
+              })
+            );
+          } catch {
+            dataTransfer = null;
+          }
+        }
+        const stepDelay = Math.max(5, Math.round(durationMs / steps));
+        let lastDragOverEl = sourceEl;
+        for (let i = 1; i <= steps; i += 1) {
+          const t = i / steps;
+          const ix = sx + (tx - sx) * t;
+          const iy = sy + (ty - sy) * t;
+          this.hud.moveCursorTo(ix, iy, `DRAG \u2192 (${Math.round(ix)}, ${Math.round(iy)})`, true);
+          const overEl = document.elementFromPoint(ix, iy) || document.documentElement;
+          overEl.dispatchEvent(
+            new PointerEvent("pointermove", makePointerEventInit(ix, iy, { button: 0, buttons: 1 }))
+          );
+          overEl.dispatchEvent(
+            new MouseEvent("mousemove", makeMouseEventInit(ix, iy, { button: 0, buttons: 1 }))
+          );
+          if (dataTransfer) {
+            if (overEl !== lastDragOverEl) {
+              lastDragOverEl?.dispatchEvent(
+                new DragEvent("dragleave", { bubbles: true, clientX: ix, clientY: iy, dataTransfer })
+              );
+              overEl.dispatchEvent(
+                new DragEvent("dragenter", {
+                  bubbles: true,
+                  cancelable: true,
+                  clientX: ix,
+                  clientY: iy,
+                  dataTransfer
+                })
+              );
+              lastDragOverEl = overEl;
+            }
+            overEl.dispatchEvent(
+              new DragEvent("dragover", {
+                bubbles: true,
+                cancelable: true,
+                clientX: ix,
+                clientY: iy,
+                dataTransfer
+              })
+            );
+          }
+          await sleep(stepDelay);
+        }
+        const dropEl = document.elementFromPoint(tx, ty) || targetEl || document.documentElement;
+        if (dropEl && dropEl !== document.body && dropEl !== document.documentElement) {
+          this.hud.highlightElement(dropEl, `DROP \xB7 ${this.snapshot.getElementLabel(dropEl)}`);
+        }
+        this.hud.moveCursorTo(tx, ty, `DROP \xB7 ${this.snapshot.getElementLabel(dropEl)}`, false);
+        if (dataTransfer) {
+          dropEl.dispatchEvent(
+            new DragEvent("drop", {
+              bubbles: true,
+              cancelable: true,
+              clientX: tx,
+              clientY: ty,
+              dataTransfer
+            })
+          );
+          sourceEl.dispatchEvent(
+            new DragEvent("dragend", { bubbles: true, clientX: tx, clientY: ty, dataTransfer })
+          );
+        }
+        dropEl.dispatchEvent(
+          new PointerEvent("pointerup", makePointerEventInit(tx, ty, { button: 0, buttons: 0 }))
+        );
+        dropEl.dispatchEvent(
+          new MouseEvent("mouseup", makeMouseEventInit(tx, ty, { button: 0, buttons: 0 }))
+        );
+        return {
+          dragged: true,
+          from: {
+            x: Math.round(sx * 100) / 100,
+            y: Math.round(sy * 100) / 100,
+            label: this.snapshot.getElementLabel(sourceEl)
+          },
+          to: {
+            x: Math.round(tx * 100) / 100,
+            y: Math.round(ty * 100) / 100,
+            label: this.snapshot.getElementLabel(dropEl)
+          },
+          steps
+        };
+      });
+      this.registerAction("fill", async (params) => {
+        const el = this.snapshot.resolveTarget(params);
+        const label = params.label || this.snapshot.getElementLabel(el);
+        await this.focusAndHighlight(el, `FILL \xB7 ${label}`);
+        if (typeof el.focus === "function") {
+          el.focus({ preventScroll: true });
+        }
+        const nextVal = params.clear === false ? `${el.value || ""}${params.text}` : params.text;
+        setNativeValue(el, nextVal);
+        if (params.pressEnter) {
+          const enterInit = buildKeyInit("Enter", {});
+          el.dispatchEvent(new KeyboardEvent("keydown", enterInit));
+          el.dispatchEvent(new KeyboardEvent("keypress", enterInit));
+          el.dispatchEvent(new KeyboardEvent("keyup", enterInit));
+          if (el.form && typeof el.form.requestSubmit === "function") {
+            el.form.requestSubmit();
+          }
+        }
+        return { filled: true, label, valueLength: nextVal.length };
+      });
+      this.registerAction("select_option", async (params) => {
+        const el = this.snapshot.resolveTarget(params);
+        if (!(el instanceof HTMLSelectElement)) {
+          throw new Error(`Target element is <${el.tagName.toLowerCase()}>, expected <select>.`);
+        }
+        const label = this.snapshot.getElementLabel(el);
+        await this.focusAndHighlight(el, `SELECT \xB7 ${params.text || params.value}`);
+        const options = Array.from(el.options);
+        const match = options.find(
+          (opt) => params.value !== void 0 ? opt.value === params.value : opt.text.trim() === params.text || opt.text.includes(params.text)
+        );
+        if (!match) {
+          throw new Error(`Option not found (${params.value ?? params.text}).`);
+        }
+        el.value = match.value;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return { selected: true, label, value: match.value, text: match.text.trim() };
+      });
+      this.registerAction("press_key", (params) => {
+        const el = params.uid || params.selector ? this.snapshot.resolveTarget(params) : document.activeElement || document.body;
+        if (el && typeof el.focus === "function") el.focus({ preventScroll: true });
+        const modFlags = parseModifiers(params.modifiers);
+        const modPrefix = params.modifiers?.length ? `${params.modifiers.join("+")}+` : "";
+        this.hud.highlightElement(el, `KEY \xB7 ${modPrefix}${params.key}`, 1200);
+        const keyInit = buildKeyInit(params.key, modFlags);
+        const kd = new KeyboardEvent("keydown", keyInit);
+        el.dispatchEvent(kd);
+        if (!kd.defaultPrevented && (modFlags.ctrlKey || modFlags.metaKey) && String(params.key).toLowerCase() === "a") {
+          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+            el.select();
+          } else if (el.isContentEditable) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+          }
+        }
+        if (params.key.length === 1 || params.key === "Enter") {
+          el.dispatchEvent(new KeyboardEvent("keypress", keyInit));
+        }
+        el.dispatchEvent(new KeyboardEvent("keyup", keyInit));
+        if (!kd.defaultPrevented && params.key === "Enter" && !modFlags.ctrlKey && !modFlags.shiftKey) {
+          if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && el.form?.requestSubmit) {
+            el.form.requestSubmit();
+          }
+        }
+        return { pressed: `${modPrefix}${params.key}` };
+      });
+      this.registerAction("scroll", async (params) => {
+        const direction = params.direction ?? "down";
+        const amount = params.amount ?? 600;
+        if (params.containerUid || params.containerSelector) {
+          const containerEl = this.snapshot.resolveTarget({
+            uid: params.containerUid,
+            selector: params.containerSelector
+          });
+          ensureInViewport(containerEl);
+          this.hud.highlightElement(containerEl, `SCROLL \xB7 ${direction} ${amount}px`, 1200);
+          if (direction === "top") {
+            containerEl.scrollTo({ top: 0, behavior: "instant" });
+          } else if (direction === "bottom") {
+            containerEl.scrollTo({ top: containerEl.scrollHeight, behavior: "instant" });
+          } else if (direction === "up") {
+            containerEl.scrollBy({ top: -amount, behavior: "instant" });
+          } else if (direction === "left") {
+            containerEl.scrollBy({ left: -amount, behavior: "instant" });
+          } else if (direction === "right") {
+            containerEl.scrollBy({ left: amount, behavior: "instant" });
+          } else {
+            containerEl.scrollBy({ top: amount, behavior: "instant" });
+          }
+          return {
+            container: this.snapshot.getElementLabel(containerEl),
+            scrollTop: Math.round(containerEl.scrollTop),
+            scrollLeft: Math.round(containerEl.scrollLeft),
+            scrollHeight: Math.round(containerEl.scrollHeight),
+            scrollWidth: Math.round(containerEl.scrollWidth),
+            clientHeight: Math.round(containerEl.clientHeight),
+            clientWidth: Math.round(containerEl.clientWidth)
+          };
+        }
+        if (params.uid || params.selector) {
+          const el = this.snapshot.resolveTarget(params);
+          await this.focusAndHighlight(el, `SCROLL \xB7 ${this.snapshot.getElementLabel(el)}`);
+        } else {
+          if (direction === "top") {
+            window.scrollTo({ top: 0, behavior: "instant" });
+          } else if (direction === "bottom") {
+            window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
+          } else if (direction === "up") {
+            window.scrollBy({ top: -amount, behavior: "instant" });
+          } else if (direction === "left") {
+            window.scrollBy({ left: -amount, behavior: "instant" });
+          } else if (direction === "right") {
+            window.scrollBy({ left: amount, behavior: "instant" });
+          } else {
+            window.scrollBy({ top: amount, behavior: "instant" });
+          }
+        }
+        return {
+          scrollX: Math.round(window.scrollX),
+          scrollY: Math.round(window.scrollY),
+          scrollHeight: document.documentElement.scrollHeight
+        };
+      });
+      this.registerAction("wait", async (params) => {
+        const timeoutMs = params.ms ?? 8e3;
+        if (!params.text && !params.selector) {
+          await sleep(timeoutMs);
+          return { waitedMs: timeoutMs, url: location.href };
+        }
+        const checkMatch = () => {
+          if (params.selector && document.querySelector(params.selector)) {
+            return { matched: "selector", selector: params.selector, url: location.href };
+          }
+          if (params.text && (document.body?.innerText || "").includes(params.text)) {
+            return { matched: "text", text: params.text, url: location.href };
+          }
+          return null;
+        };
+        const immediate = checkMatch();
+        if (immediate) return immediate;
+        return await new Promise((resolve, reject) => {
+          let settled = false;
+          let observer = null;
+          let fallbackTimer = null;
+          let deadlineTimer = null;
+          const cleanup = () => {
+            if (observer) {
+              observer.disconnect();
+              observer = null;
+            }
+            if (fallbackTimer) {
+              clearInterval(fallbackTimer);
+              fallbackTimer = null;
+            }
+            if (deadlineTimer) {
+              clearTimeout(deadlineTimer);
+              deadlineTimer = null;
+            }
+          };
+          const tryResolve = () => {
+            if (settled) return;
+            const hit = checkMatch();
+            if (hit) {
+              settled = true;
+              cleanup();
+              resolve(hit);
+            }
+          };
+          const root = document.documentElement || document.body;
+          if (root) {
+            observer = new MutationObserver(tryResolve);
+            observer.observe(root, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              characterData: true
+            });
+          }
+          fallbackTimer = setInterval(tryResolve, 50);
+          deadlineTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error(`Timed out waiting for ${params.selector || params.text}`));
+          }, timeoutMs);
+        });
+      });
+      this.registerAction("get_text", (params) => {
+        const target = params.selector ? document.querySelector(params.selector) : document.body;
+        if (!target) {
+          throw new Error(`No element matched selector: ${params.selector}`);
+        }
+        const maxLength = params.maxLength ?? 12e3;
+        const text = (target.innerText || target.textContent || "").trim().slice(0, maxLength);
+        return { title: document.title, url: location.href, text };
+      });
+      this.registerAction("set_status", async (params) => {
+        if (this.hud.lastHudState) {
+          this.hud.renderState({
+            ...this.hud.lastHudState,
+            hudState: params.state || this.hud.lastHudState.hudState,
+            hudMessage: params.message || this.hud.lastHudState.hudMessage
+          });
+        }
+        if (params.uid || params.selector) {
+          const el = this.snapshot.resolveTarget(params);
+          await this.focusAndHighlight(el, params.message || "TARGET");
+        }
+        return { ok: true, state: params.state, message: params.message };
+      });
+      this.registerAction("test_hud", () => {
+        const target = document.querySelector("a, button, input") || document.body;
+        if (target) {
+          const rect = this.hud.highlightElement(target, "TEST \xB7 \u505C\u9760\u680F\u4E0E\u865A\u62DF\u5149\u6807\u6B63\u5E38", 2e3);
+          if (rect) {
+            this.hud.moveCursorTo(
+              rect.left + rect.width / 2,
+              rect.top + rect.height / 2,
+              "TEST \xB7 \u5B9A\u4F4D\u6B63\u5E38"
+            );
+          }
+        }
+        return { ok: true };
+      });
+    }
+  };
+
+  // extension/src/content/index.js
+  (() => {
+    if (window.__AGY_CHROME_BRIDGE_LOADED__) return;
+    window.__AGY_CHROME_BRIDGE_LOADED__ = true;
+    const hud = new HudOverlayController();
+    const snapshot = new SnapshotCollector(hud.host);
+    const executor = new DomActionExecutor(hud, snapshot);
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || typeof msg !== "object") return false;
+      if (msg.type === "hud_state") {
+        hud.renderState(msg.payload);
+        return false;
+      }
+      if (msg.type === "dom_action") {
+        if (msg.hudSnapshot) {
+          hud.renderState(msg.hudSnapshot);
+        }
+        executor.execute(msg.action, msg.params || {}).then((result) => sendResponse(result)).catch((err) => {
+          sendResponse({ __error: err instanceof Error ? err.message : String(err) });
+        });
+        return true;
+      }
+      if (msg.type === "dom_batch") {
+        if (msg.hudSnapshot) {
+          hud.renderState(msg.hudSnapshot);
+        }
+        (async () => {
+          const steps = Array.isArray(msg.steps) ? msg.steps : [];
+          const stopOnError = msg.stopOnError !== false;
+          const results = [];
+          executor.setBatchMode(true);
+          try {
+            for (const step of steps) {
+              try {
+                const result = await executor.execute(step.action, step.params || {});
+                results.push({ ok: true, result });
+              } catch (err) {
+                const error = err instanceof Error ? err.message : String(err);
+                results.push({ ok: false, error });
+                if (stopOnError) break;
+              }
+            }
+          } finally {
+            executor.setBatchMode(false);
+          }
+          return { results };
+        })().then((res) => sendResponse(res)).catch((err) => {
+          sendResponse({ __error: err instanceof Error ? err.message : String(err) });
+        });
+        return true;
+      }
+      return false;
+    });
+  })();
+})();

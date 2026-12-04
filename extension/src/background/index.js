@@ -1,0 +1,164 @@
+/**
+ * Chrome 扩展 Service Worker 后台入口模块
+ *
+ * 负责初始化存储状态、调试器生命周期、WebSocket 长连接保活，
+ * 并统一响应来自页面 HUD 与扩展弹窗的控制消息。
+ */
+
+import {
+  runtimeState,
+  loadInitialState,
+  pushActionLog,
+  getHudSnapshot,
+  persistAndBroadcastState,
+} from "../storage/state-store.js";
+import { initDebuggerLifecycleListeners } from "./cdp-input.js";
+import { BridgeWsClient } from "./ws-client.js";
+import { handleAction, resolveTab, sendToTabContent } from "./action-router.js";
+
+/** 全局 WebSocket 客户端实例 */
+const wsClient = new BridgeWsClient(handleAction);
+
+initDebuggerLifecycleListeners();
+
+/**
+ * 扩展内部消息处理映射表（按消息 type 路由，方便扩展新控制指令）
+ * @type {Record<string, (msg: any, sendResponse: (res: any) => void) => boolean>}
+ */
+const MESSAGE_HANDLERS = {
+  /** 获取当前 HUD 与连接状态快照 */
+  hud_get_state(_msg, sendResponse) {
+    sendResponse(getHudSnapshot());
+    return false;
+  },
+
+  /** 切换人工暂停 / 恢复接管状态 */
+  hud_toggle_pause(_msg, sendResponse) {
+    runtimeState.paused = !runtimeState.paused;
+    pushActionLog(
+      runtimeState.paused ? "paused" : "idle",
+      runtimeState.paused ? "已由用户暂停（人工接管中）" : "已恢复 AI 操控"
+    );
+    persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+    return true;
+  },
+
+  /** 显示或隐藏页面状态栏 */
+  hud_set_visibility(msg, sendResponse) {
+    runtimeState.hudVisible = Boolean(msg.visible);
+    persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+    return true;
+  },
+
+  /** 设置页面状态栏停靠方位（bottom / top / right） */
+  hud_set_dock(msg, sendResponse) {
+    const dock = msg.dock;
+    if (dock === "bottom" || dock === "top" || dock === "right") {
+      runtimeState.hudDock = dock;
+      persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+      return true;
+    }
+    sendResponse(getHudSnapshot());
+    return false;
+  },
+
+  /** 设置前端主题（dark / light）与自定义强调色 */
+  hud_set_theme(msg, sendResponse) {
+    let changed = false;
+    if (msg.theme === "dark" || msg.theme === "light") {
+      runtimeState.hudTheme = msg.theme;
+      changed = true;
+    }
+    if (typeof msg.accent === "string" && /^#[0-9a-fA-F]{6}$/.test(msg.accent)) {
+      runtimeState.hudAccent = msg.accent;
+      changed = true;
+    }
+    if (changed) {
+      persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+      return true;
+    }
+    sendResponse(getHudSnapshot());
+    return false;
+  },
+
+  /** 清空历史操作时间线日志 */
+  hud_clear_logs(_msg, sendResponse) {
+    runtimeState.actionLog = [];
+    runtimeState.hudMessage = runtimeState.connected ? "已清空日志，待命" : "未连接本地 MCP";
+    persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+    return true;
+  },
+
+  /** 更新 WebSocket 地址并立即重连 */
+  popup_update_ws_url(msg, sendResponse) {
+    const nextUrl = String(msg.wsUrl || "").trim();
+    if (nextUrl) {
+      runtimeState.wsUrl = nextUrl;
+      persistAndBroadcastState().then(() => {
+        wsClient.reconnectNow();
+        sendResponse({ ok: true, wsUrl: runtimeState.wsUrl });
+      });
+      return true;
+    }
+    sendResponse({ ok: false });
+    return false;
+  },
+
+  /** 手动触发重连 */
+  popup_reconnect(_msg, sendResponse) {
+    wsClient.reconnectNow();
+    sendResponse({ ok: true });
+    return false;
+  },
+
+  /** 在当前活跃页面触发一次高亮框与虚拟光标测试 */
+  popup_test_hud(_msg, sendResponse) {
+    (async () => {
+      try {
+        const tab = await resolveTab();
+        pushActionLog("working", "测试提示：状态栏、高亮框与虚拟光标工作正常");
+        await persistAndBroadcastState();
+        const res = await sendToTabContent(tab.id, {
+          type: "dom_action",
+          action: "test_hud",
+          params: {},
+          hudSnapshot: getHudSnapshot(),
+        });
+        if (res && res.__error) {
+          sendResponse({ ok: false, error: res.__error });
+        } else {
+          sendResponse({ ok: true });
+        }
+      } catch (err) {
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    })();
+    return true;
+  },
+};
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || typeof msg !== "object") return false;
+  const handler = MESSAGE_HANDLERS[msg.type];
+  return handler ? handler(msg, sendResponse) : false;
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "keepalive") {
+    wsClient.ensureConnected();
+  }
+});
+
+/**
+ * 引导初始化后台状态并启动保活定时器和 WebSocket 连接
+ * @returns {Promise<void>}
+ */
+async function bootstrapBackground() {
+  await loadInitialState();
+  chrome.alarms.create("keepalive", { periodInMinutes: 1 });
+  wsClient.connect();
+}
+
+chrome.runtime.onInstalled.addListener(bootstrapBackground);
+chrome.runtime.onStartup.addListener(bootstrapBackground);
+bootstrapBackground();
