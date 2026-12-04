@@ -67,7 +67,13 @@ function nowTimeStr() {
   return d.toTimeString().slice(0, 8);
 }
 
+let persistTimer = null;
+
 async function persistAndBroadcastState() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
   await chrome.storage.local.set({
     wsUrl: runtimeState.wsUrl,
     connected: runtimeState.connected,
@@ -81,6 +87,14 @@ async function persistAndBroadcastState() {
   });
   await syncBadge();
   await broadcastHudToActiveTabs();
+}
+
+function schedulePersistAndBroadcast(delayMs = 80) {
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persistAndBroadcastState().catch(() => {});
+  }, delayMs);
 }
 
 async function syncBadge() {
@@ -336,7 +350,7 @@ function waitForTabLoad(tabId, timeoutMs = 15000) {
 
     const onUpdated = (updatedId, changeInfo) => {
       if (updatedId === tabId && changeInfo.status === "complete") {
-        setTimeout(done, 150);
+        setTimeout(done, 35);
       }
     };
 
@@ -345,7 +359,7 @@ function waitForTabLoad(tabId, timeoutMs = 15000) {
 
     chrome.tabs.get(tabId).then((tab) => {
       if (tab?.status === "complete" && tab?.url && tab.url !== "about:blank") {
-        setTimeout(done, 150);
+        setTimeout(done, 35);
       }
     }).catch(() => {});
   });
@@ -423,7 +437,7 @@ function mapCdpKey(key) {
 
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
-  const chunkSize = 8192;
+  const chunkSize = 32768;
   let binary = "";
   for (let i = 0; i < bytes.length; i += chunkSize) {
     const chunk = bytes.subarray(i, i + chunkSize);
@@ -466,6 +480,75 @@ async function cropAndScaleDataUrl(dataUrl, clip, dpr, scale, format, quality) {
     };
   } finally {
     bitmap.close();
+  }
+}
+
+const DOM_ACTIONS = new Set([
+  "snapshot",
+  "click",
+  "double_click",
+  "drag",
+  "fill",
+  "select_option",
+  "press_key",
+  "scroll",
+  "wait",
+  "get_text",
+  "set_status",
+]);
+
+function summarizeDomAction(action, params) {
+  const targetDesc =
+    params.label ||
+    params.uid ||
+    params.selector ||
+    (typeof params.x === "number" ? `(${params.x},${params.y})` : "");
+  switch (action) {
+    case "snapshot":
+      return "正在读取页面元素...";
+    case "click":
+      return `正在点击: ${targetDesc}`;
+    case "double_click":
+      return `正在双击: ${targetDesc}`;
+    case "drag":
+      return `正在拖拽: ${params.label || params.fromUid || params.fromSelector || "起点"} → ${params.toUid || params.toSelector || "终点"}`;
+    case "fill":
+      return `正在输入: ${targetDesc}`;
+    case "select_option":
+      return `正在选择下拉项: ${params.text || params.value}`;
+    case "press_key":
+      return `正在按键: ${params.modifiers?.length ? `${params.modifiers.join("+")}+` : ""}${params.key}`;
+    case "scroll":
+      return `正在滚动 (${params.containerUid || params.containerSelector ? "局部容器" : params.direction || "element"})`;
+    case "wait":
+      return params.text ? `等待文本: ${params.text}` : params.selector ? `等待元素: ${params.selector}` : `等待 ${params.ms}ms`;
+    case "get_text":
+      return "正在读取页面文本...";
+    case "set_status":
+      return params.message || "更新状态";
+    default:
+      return action;
+  }
+}
+
+function recordDomCompletionLog(action, params, result) {
+  const targetDesc =
+    params.label ||
+    params.uid ||
+    params.selector ||
+    (typeof params.x === "number" ? `(${params.x},${params.y})` : "");
+  if (action === "click") {
+    pushLog("done", `已点击: ${result?.label || targetDesc}`);
+  } else if (action === "double_click") {
+    pushLog("done", `已双击: ${result?.label || targetDesc}`);
+  } else if (action === "drag") {
+    pushLog("done", `已完成拖拽: ${result?.from?.label || ""} → ${result?.to?.label || ""}`);
+  } else if (action === "fill") {
+    pushLog("done", `已输入: ${result?.label || targetDesc}`);
+  } else if (action === "select_option") {
+    pushLog("done", `已选择: ${result?.label || params.text || params.value}`);
+  } else if (action === "snapshot") {
+    pushLog("idle", `已扫描页面 (${result?.elements?.length ?? 0} 个元素)`);
   }
 }
 
@@ -547,8 +630,8 @@ async function handleTrustedDrag(tabId, params) {
   });
   if (prep && prep.__error) throw new Error(prep.__error);
 
-  const steps = Math.max(2, Math.min(60, params.steps ?? 16));
-  const durationMs = Math.max(40, Math.min(3000, params.durationMs ?? 280));
+  const steps = Math.max(2, Math.min(60, params.steps ?? 10));
+  const durationMs = Math.max(40, Math.min(3000, params.durationMs ?? 140));
   const stepDelay = Math.max(6, Math.round(durationMs / steps));
 
   await ensureDebugger(tabId);
@@ -677,7 +760,7 @@ async function handleAction(action, params) {
 
     case "open_tab": {
       pushLog("working", `正在打开新标签页: ${params.url}`);
-      await persistAndBroadcastState();
+      schedulePersistAndBroadcast(0);
       const created = await chrome.tabs.create({
         url: params.url,
         active: params.active ?? true,
@@ -685,7 +768,7 @@ async function handleAction(action, params) {
       runtimeState.lastControlledTabId = created.id;
       const loaded = await waitForTabLoad(created.id);
       pushLog("done", `已打开: ${loaded.title || loaded.url || params.url}`);
-      await persistAndBroadcastState();
+      schedulePersistAndBroadcast();
       return {
         tabId: loaded.id,
         title: loaded.title,
@@ -696,11 +779,11 @@ async function handleAction(action, params) {
     case "navigate": {
       const tab = await resolveTab(params.tabId);
       pushLog("working", `正在跳转: ${params.url}`);
-      await persistAndBroadcastState();
+      schedulePersistAndBroadcast(0);
       await chrome.tabs.update(tab.id, { url: params.url });
       const loaded = await waitForTabLoad(tab.id);
       pushLog("done", `已加载: ${loaded.title || loaded.url || params.url}`);
-      await persistAndBroadcastState();
+      schedulePersistAndBroadcast();
       return {
         tabId: loaded.id,
         title: loaded.title,
@@ -714,7 +797,7 @@ async function handleAction(action, params) {
       await chrome.windows.update(tab.windowId, { focused: true });
       runtimeState.lastControlledTabId = tab.id;
       pushLog("working", `切换到标签页: ${tab.title || tab.url}`);
-      await persistAndBroadcastState();
+      schedulePersistAndBroadcast();
       return { tabId: tab.id, title: tab.title, url: tab.url };
     }
 
@@ -725,7 +808,7 @@ async function handleAction(action, params) {
         runtimeState.lastControlledTabId = null;
       }
       pushLog("done", `已关闭标签页 #${params.tabId}`);
-      await persistAndBroadcastState();
+      schedulePersistAndBroadcast();
       return { closedTabId: params.tabId };
     }
 
@@ -739,7 +822,7 @@ async function handleAction(action, params) {
       const tab = await resolveTab(params.tabId);
       if (!tab.active) {
         await chrome.tabs.update(tab.id, { active: true });
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 50));
       }
 
       const hasClip = Boolean(params.uid || params.selector || params.clip);
@@ -771,7 +854,6 @@ async function handleAction(action, params) {
           action: "set_overlay_hidden",
           params: { hidden: true },
         }).catch(() => {});
-        await new Promise((r) => setTimeout(r, 30));
       }
 
       let rawDataUrl;
@@ -782,7 +864,7 @@ async function handleAction(action, params) {
         rawDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, captureOpts);
       } finally {
         if (shouldHideOverlay) {
-          await sendToTabContent(tab.id, {
+          sendToTabContent(tab.id, {
             type: "dom_action",
             action: "set_overlay_hidden",
             params: { hidden: false },
@@ -832,30 +914,101 @@ async function handleAction(action, params) {
       const defaultTabId = params.tabId;
       const results = [];
 
-      for (let i = 0; i < steps.length; i += 1) {
+      let i = 0;
+      while (i < steps.length) {
         const step = steps[i];
         if (!step || !step.action || step.action === "batch") {
           const errMsg = `Invalid batch step at index ${i}`;
           if (stopOnError) throw new Error(errMsg);
           results.push({ index: i, ok: false, error: errMsg });
+          i += 1;
           continue;
         }
-        try {
-          const stepParams = { ...(step.params || {}) };
-          if (defaultTabId !== undefined && stepParams.tabId === undefined) {
-            stepParams.tabId = defaultTabId;
+
+        const stepParams = { ...(step.params || {}) };
+        if (defaultTabId !== undefined && stepParams.tabId === undefined) {
+          stepParams.tabId = defaultTabId;
+        }
+
+        // Coalesce consecutive same-tab pure DOM steps into one content-script round-trip.
+        if (DOM_ACTIONS.has(step.action) && !stepParams.trusted) {
+          const tab = await resolveTab(stepParams.tabId);
+          const chunk = [];
+          while (i < steps.length) {
+            const cur = steps[i];
+            if (!cur || !cur.action || !DOM_ACTIONS.has(cur.action)) break;
+            const curParams = { ...(cur.params || {}) };
+            if (defaultTabId !== undefined && curParams.tabId === undefined) {
+              curParams.tabId = defaultTabId;
+            }
+            if (curParams.trusted) break;
+            if (curParams.tabId !== undefined && curParams.tabId !== tab.id) break;
+            chunk.push({ index: i, action: cur.action, params: curParams });
+            i += 1;
           }
+
+          const firstChunk = chunk[0];
+          if (firstChunk.action !== "get_text") {
+            pushLog(
+              chunk.length > 1 ? "working" : (firstChunk.action === "set_status" ? (firstChunk.params.state || "working") : "working"),
+              chunk.length > 1 ? `批量执行 ${chunk.length} 步操作...` : summarizeDomAction(firstChunk.action, firstChunk.params)
+            );
+          }
+
+          const batchRes = await sendToTabContent(tab.id, {
+            type: "dom_batch",
+            steps: chunk,
+            stopOnError,
+            hudSnapshot: getHudSnapshot(),
+          });
+
+          if (batchRes && batchRes.__error) {
+            throw new Error(batchRes.__error);
+          }
+
+          const chunkResults = Array.isArray(batchRes?.results) ? batchRes.results : [];
+          for (let j = 0; j < chunkResults.length; j += 1) {
+            const item = chunkResults[j];
+            const src = chunk[j];
+            if (item.ok) {
+              recordDomCompletionLog(src.action, src.params, item.result);
+              results.push({
+                index: src.index,
+                action: src.action,
+                ok: true,
+                result: { tabId: tab.id, ...item.result },
+              });
+            } else {
+              if (stopOnError) {
+                schedulePersistAndBroadcast();
+                throw new Error(`Batch failed at step ${src.index} (${src.action}): ${item.error}`);
+              }
+              results.push({
+                index: src.index,
+                action: src.action,
+                ok: false,
+                error: item.error,
+              });
+            }
+          }
+          continue;
+        }
+
+        try {
           const res = await handleAction(step.action, stepParams);
           results.push({ index: i, action: step.action, ok: true, result: res });
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
           if (stopOnError) {
+            schedulePersistAndBroadcast();
             throw new Error(`Batch failed at step ${i} (${step.action}): ${errMsg}`);
           }
           results.push({ index: i, action: step.action, ok: false, error: errMsg });
         }
+        i += 1;
       }
 
+      schedulePersistAndBroadcast();
       return { count: results.length, results };
     }
 
@@ -871,25 +1024,9 @@ async function handleAction(action, params) {
     case "get_text":
     case "set_status": {
       const tab = await resolveTab(params.tabId);
-      const targetDesc = params.label || params.uid || params.selector || (typeof params.x === "number" ? `(${params.x},${params.y})` : "");
-      const summaryMap = {
-        snapshot: "正在读取页面元素...",
-        click: `正在点击: ${targetDesc}`,
-        double_click: `正在双击: ${targetDesc}`,
-        drag: `正在拖拽: ${params.label || params.fromUid || params.fromSelector || "起点"} → ${params.toUid || params.toSelector || "终点"}`,
-        fill: `正在输入: ${targetDesc}`,
-        select_option: `正在选择下拉项: ${params.text || params.value}`,
-        press_key: `正在按键: ${params.modifiers?.length ? `${params.modifiers.join("+")}+` : ""}${params.key}`,
-        scroll: `正在滚动 (${params.containerUid || params.containerSelector ? "局部容器" : params.direction || "element"})`,
-        wait: params.text ? `等待文本: ${params.text}` : params.selector ? `等待元素: ${params.selector}` : `等待 ${params.ms}ms`,
-        get_text: "正在读取页面文本...",
-        set_status: params.message || "更新状态",
-      };
-
       const logState = action === "set_status" ? (params.state || "working") : "working";
       if (action !== "get_text") {
-        pushLog(logState, summaryMap[action]);
-        await persistAndBroadcastState();
+        pushLog(logState, summarizeDomAction(action, params));
       }
 
       let result;
@@ -911,19 +1048,9 @@ async function handleAction(action, params) {
         }
       }
 
-      if (action === "click" || action === "double_click" || action === "drag" || action === "fill" || action === "select_option") {
-        const doneMap = {
-          click: `已点击: ${result?.label || targetDesc}`,
-          double_click: `已双击: ${result?.label || targetDesc}`,
-          drag: `已完成拖拽: ${result?.from?.label || ""} → ${result?.to?.label || ""}`,
-          fill: `已输入: ${result?.label || targetDesc}`,
-          select_option: `已选择: ${result?.label || params.text || params.value}`,
-        };
-        pushLog("done", doneMap[action]);
-        await persistAndBroadcastState();
-      } else if (action === "snapshot") {
-        pushLog("idle", `已扫描页面 (${result?.elements?.length ?? 0} 个元素)`);
-        await persistAndBroadcastState();
+      recordDomCompletionLog(action, params, result);
+      if (action !== "get_text") {
+        schedulePersistAndBroadcast();
       }
 
       return {

@@ -10,6 +10,8 @@
   let highlightTimer = null;
   let logsDrawerOpen = false;
   let currentDock = "bottom";
+  let lastHudState = null;
+  let inBatchMode = false;
 
   const host = document.createElement("div");
   host.id = "agy-chrome-bridge-host";
@@ -430,6 +432,7 @@
 
   function renderHudState(state) {
     if (!state) return;
+    lastHudState = { ...state };
     mountHost();
 
     const visible = state.hudVisible !== false;
@@ -548,8 +551,28 @@
     }
   });
 
-  chrome.storage.onChanged.addListener((_changes, area) => {
-    if (area === "local") {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (!lastHudState) {
+      chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
+        if (!chrome.runtime.lastError && state) renderHudState(state);
+      });
+      return;
+    }
+    const keys = ["connected", "paused", "hudVisible", "hudDock", "hudState", "hudMessage", "actionLog"];
+    let dirty = false;
+    const next = { ...lastHudState };
+    for (const k of keys) {
+      if (changes[k] && "newValue" in changes[k]) {
+        next[k] = changes[k].newValue;
+        dirty = true;
+      }
+    }
+    if (dirty) renderHudState(next);
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
       chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
         if (!chrome.runtime.lastError && state) renderHudState(state);
       });
@@ -605,15 +628,20 @@
     return rect;
   }
 
-  function isElementVisible(el) {
-    if (!el || !(el instanceof Element)) return false;
-    if (host.contains(el) || el === host) return false;
+  function getVisibleRect(el) {
+    if (!el || !(el instanceof Element)) return null;
+    if (host.contains(el) || el === host) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 1 || rect.height <= 1) return null;
     const style = window.getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
-      return false;
+      return null;
     }
-    const rect = el.getBoundingClientRect();
-    return rect.width > 1 && rect.height > 1;
+    return { rect, style };
+  }
+
+  function isElementVisible(el) {
+    return Boolean(getVisibleRect(el));
   }
 
   function getElementLabel(el) {
@@ -654,9 +682,9 @@
     const rect = el.getBoundingClientRect();
     if (!isInViewport(rect)) {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await sleep(25);
+      return el.getBoundingClientRect();
     }
-    return el.getBoundingClientRect();
+    return rect;
   }
 
   function parseModifiers(modifiers = []) {
@@ -713,18 +741,22 @@
     let idx = 0;
     for (const el of all) {
       if (containers.length >= limit) break;
-      if (host.contains(el) || !isElementVisible(el)) continue;
-      const style = window.getComputedStyle(el);
+      if (el.clientHeight <= 0 && el.clientWidth <= 0) continue;
+      const mayScrollY = el.scrollHeight > el.clientHeight + 4;
+      const mayScrollX = el.scrollWidth > el.clientWidth + 4;
+      if (!mayScrollY && !mayScrollX) continue;
+      const vis = getVisibleRect(el);
+      if (!vis) continue;
+      const { rect, style } = vis;
       const oy = style.overflowY;
       const ox = style.overflowX;
-      const canScrollY = (oy === "auto" || oy === "scroll" || oy === "overlay") && el.scrollHeight > el.clientHeight + 4;
-      const canScrollX = (ox === "auto" || ox === "scroll" || ox === "overlay") && el.scrollWidth > el.clientWidth + 4;
+      const canScrollY = mayScrollY && (oy === "auto" || oy === "scroll" || oy === "overlay");
+      const canScrollX = mayScrollX && (ox === "auto" || ox === "scroll" || ox === "overlay");
       if (!canScrollY && !canScrollX) continue;
 
       idx += 1;
       const uid = `s${idx}`;
       uidRegistry.set(uid, el);
-      const rect = el.getBoundingClientRect();
       containers.push({
         uid,
         tag: el.tagName.toLowerCase(),
@@ -761,25 +793,37 @@
       "[role='combobox']",
       "[role='tab']",
       "[role='menuitem']",
+      "[role='slider']",
       "[draggable='true']",
       "[contenteditable='true']",
       "[tabindex]:not([tabindex='-1'])",
+      "[class*='drag']:not([class*='dragon'])",
+      "[class*='drop-target']",
+      "[class*='dropzone']",
+      "[aria-dropeffect]",
       "canvas",
     ].join(",");
 
-    const candidates = Array.from(document.querySelectorAll(selectorList));
+    const candidates = document.querySelectorAll(selectorList);
     const elements = [];
     let counter = 0;
 
     for (const el of candidates) {
       if (elements.length >= maxElements) break;
-      if (!isElementVisible(el)) continue;
+      const vis = getVisibleRect(el);
+      if (!vis) continue;
+      const { rect, style } = vis;
+
+      const isStandardInteractive =
+        el.matches("a[href],button,input,textarea,select,[role='button'],[role='link'],[role='textbox'],[role='combobox'],[role='tab'],[role='menuitem'],[role='slider'],[draggable='true'],[contenteditable='true'],[tabindex]:not([tabindex='-1']),canvas");
+      const isGrabCursor = style.cursor === "grab" || style.cursor === "grabbing" || style.cursor === "move";
+      const isDropTarget = el.matches("[class*='drop-target'],[class*='dropzone'],[aria-dropeffect]");
+      if (!isStandardInteractive && !isGrabCursor && !isDropTarget) continue;
 
       counter += 1;
       const uid = `e${counter}`;
       uidRegistry.set(uid, el);
 
-      const rect = el.getBoundingClientRect();
       const item = {
         uid,
         tag: el.tagName.toLowerCase(),
@@ -796,7 +840,8 @@
       if (type) item.type = type;
       const name = el.getAttribute("name");
       if (name) item.name = name;
-      if (el.getAttribute("draggable") === "true") item.draggable = true;
+      if (el.getAttribute("draggable") === "true" || isGrabCursor) item.draggable = true;
+      if (isDropTarget) item.dropTarget = true;
       if (el.tagName === "A" && el.getAttribute("href")) {
         item.href = el.getAttribute("href").slice(0, 120);
       }
@@ -847,7 +892,7 @@
       const cx = rect.left + rect.width / 2 + offsetX;
       const cy = rect.top + rect.height / 2 + offsetY;
       moveCursorTo(cx, cy, badge);
-      await sleep(45);
+      if (!inBatchMode) await sleep(12);
       return { cx, cy, rect };
     }
     return { cx: 0, cy: 0, rect: null };
@@ -870,7 +915,7 @@
         highlightElement(el, `CLICK · ${label}`);
       }
       moveCursorTo(cx, cy, `CLICK · ${label}`);
-      await sleep(35);
+      if (!inBatchMode) await sleep(12);
       return { el, cx, cy, label };
     }
     throw new Error("Provide uid, selector, or (x, y) coordinates.");
@@ -1030,6 +1075,9 @@
 
       case "set_overlay_hidden": {
         host.style.display = params.hidden ? "none" : "block";
+        if (params.hidden) {
+          await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+        }
         return { hidden: Boolean(params.hidden) };
       }
 
@@ -1057,7 +1105,7 @@
           const res = dispatchClickSequence(el, cx, cy, i, buttonInfo, modFlags);
           lastDefaultPrevented = res.defaultPrevented;
           if (i < count) {
-            await sleep(25);
+            await sleep(8);
           }
         }
 
@@ -1139,8 +1187,8 @@
       }
 
       case "drag": {
-        const steps = Math.max(2, Math.min(60, params.steps ?? 16));
-        const durationMs = Math.max(40, Math.min(3000, params.durationMs ?? 280));
+        const steps = Math.max(2, Math.min(60, params.steps ?? 10));
+        const durationMs = Math.max(40, Math.min(3000, params.durationMs ?? 140));
 
         let sourceEl;
         let sx;
@@ -1204,7 +1252,7 @@
           }
         }
 
-        const stepDelay = Math.max(8, Math.round(durationMs / steps));
+        const stepDelay = Math.max(5, Math.round(durationMs / steps));
         let lastDragOverEl = sourceEl;
 
         for (let i = 1; i <= steps; i += 1) {
@@ -1358,7 +1406,6 @@
           } else {
             containerEl.scrollBy({ top: amount, behavior: "instant" });
           }
-          await sleep(40);
           return {
             container: getElementLabel(containerEl),
             scrollTop: Math.round(containerEl.scrollTop),
@@ -1387,7 +1434,6 @@
           } else {
             window.scrollBy({ top: amount, behavior: "instant" });
           }
-          await sleep(40);
         }
         return {
           scrollX: Math.round(window.scrollX),
@@ -1402,17 +1448,70 @@
           await sleep(timeoutMs);
           return { waitedMs: timeoutMs, url: location.href };
         }
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
+
+        const checkMatch = () => {
           if (params.selector && document.querySelector(params.selector)) {
             return { matched: "selector", selector: params.selector, url: location.href };
           }
           if (params.text && (document.body?.innerText || "").includes(params.text)) {
             return { matched: "text", text: params.text, url: location.href };
           }
-          await sleep(120);
-        }
-        throw new Error(`Timed out waiting for ${params.selector || params.text}`);
+          return null;
+        };
+
+        const immediate = checkMatch();
+        if (immediate) return immediate;
+
+        return await new Promise((resolve, reject) => {
+          let settled = false;
+          let observer = null;
+          let fallbackTimer = null;
+          let deadlineTimer = null;
+
+          const cleanup = () => {
+            if (observer) {
+              observer.disconnect();
+              observer = null;
+            }
+            if (fallbackTimer) {
+              clearInterval(fallbackTimer);
+              fallbackTimer = null;
+            }
+            if (deadlineTimer) {
+              clearTimeout(deadlineTimer);
+              deadlineTimer = null;
+            }
+          };
+
+          const tryResolve = () => {
+            if (settled) return;
+            const hit = checkMatch();
+            if (hit) {
+              settled = true;
+              cleanup();
+              resolve(hit);
+            }
+          };
+
+          const root = document.documentElement || document.body;
+          if (root) {
+            observer = new MutationObserver(tryResolve);
+            observer.observe(root, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              characterData: true,
+            });
+          }
+
+          fallbackTimer = setInterval(tryResolve, 50);
+          deadlineTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error(`Timed out waiting for ${params.selector || params.text}`));
+          }, timeoutMs);
+        });
       }
 
       case "get_text": {
@@ -1426,6 +1525,13 @@
       }
 
       case "set_status": {
+        if (lastHudState) {
+          renderHudState({
+            ...lastHudState,
+            hudState: params.state || lastHudState.hudState,
+            hudMessage: params.message || lastHudState.hudMessage,
+          });
+        }
         if (params.uid || params.selector) {
           const el = resolveTarget(params);
           await focusAndHighlight(el, params.message || "TARGET");
@@ -1464,6 +1570,38 @@
       }
       runDomAction(msg.action, msg.params || {})
         .then((result) => sendResponse(result))
+        .catch((err) => {
+          sendResponse({ __error: err instanceof Error ? err.message : String(err) });
+        });
+      return true;
+    }
+
+    if (msg.type === "dom_batch") {
+      if (msg.hudSnapshot) {
+        renderHudState(msg.hudSnapshot);
+      }
+      (async () => {
+        const steps = Array.isArray(msg.steps) ? msg.steps : [];
+        const stopOnError = msg.stopOnError !== false;
+        const results = [];
+        inBatchMode = true;
+        try {
+          for (const step of steps) {
+            try {
+              const result = await runDomAction(step.action, step.params || {});
+              results.push({ ok: true, result });
+            } catch (err) {
+              const error = err instanceof Error ? err.message : String(err);
+              results.push({ ok: false, error });
+              if (stopOnError) break;
+            }
+          }
+        } finally {
+          inBatchMode = false;
+        }
+        return { results };
+      })()
+        .then((res) => sendResponse(res))
         .catch((err) => {
           sendResponse({ __error: err instanceof Error ? err.message : String(err) });
         });

@@ -58,7 +58,7 @@ function startHubOrPeer() {
     wss = null;
   }
 
-  const server = new WebSocketServer({ host: HOST, port: PORT });
+  const server = new WebSocketServer({ host: HOST, port: PORT, perMessageDeflate: false });
 
   server.once("listening", () => {
     wss = server;
@@ -250,7 +250,7 @@ function connectAsPeer() {
     return;
   }
 
-  const ws = new WebSocket(`ws://${HOST}:${PORT}/?role=mcp-peer`);
+  const ws = new WebSocket(`ws://${HOST}:${PORT}/?role=mcp-peer`, { perMessageDeflate: false });
   peerSocket = ws;
 
   ws.on("open", () => {
