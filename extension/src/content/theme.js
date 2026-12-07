@@ -65,6 +65,35 @@ export function buildHudStylesheet() {
     }
     #agy-highlight.visible { opacity: 1; }
 
+    /* Set-of-Mark 截图临时视觉编号层 */
+    #agy-som-layer {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      display: none;
+    }
+    #agy-som-layer.visible { display: block; }
+    .agy-som-box {
+      position: fixed;
+      border: 1.5px solid #ef4444;
+      background: rgba(239, 68, 68, 0.06);
+      border-radius: 3px;
+    }
+    .agy-som-tag {
+      position: absolute;
+      top: -15px;
+      left: -1px;
+      background: #dc2626;
+      color: #ffffff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1;
+      padding: 2px 5px;
+      border-radius: 3px;
+      white-space: nowrap;
+    }
+
     #agy-highlight-badge {
       position: absolute;
       left: 0;

@@ -46,10 +46,18 @@ export function registerTabTools(server, hub) {
     {
       url: z.string().describe("URL to open (e.g. https://modelscope.cn)"),
       active: z.boolean().optional().describe("Bring new tab to foreground (default true)"),
+      waitUntil: z
+        .enum(["load", "domcontentloaded"])
+        .optional()
+        .describe("Wait until full 'load' (default) or faster 'domcontentloaded'"),
     },
-    ({ url, active }) =>
+    ({ url, active, waitUntil }) =>
       withToolErrorHandling(() =>
-        hub.callExtension("open_tab", { url, active: active ?? true }, 35000)
+        hub.callExtension(
+          "open_tab",
+          { url, active: active ?? true, waitUntil: waitUntil ?? "load" },
+          35000
+        )
       )
   );
 
@@ -59,9 +67,15 @@ export function registerTabTools(server, hub) {
     {
       url: z.string().describe("Target URL"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
+      waitUntil: z
+        .enum(["load", "domcontentloaded"])
+        .optional()
+        .describe("Wait until full 'load' (default) or faster 'domcontentloaded'"),
     },
-    ({ url, tabId }) =>
-      withToolErrorHandling(() => hub.callExtension("navigate", { url, tabId }, 35000))
+    ({ url, tabId, waitUntil }) =>
+      withToolErrorHandling(() =>
+        hub.callExtension("navigate", { url, tabId, waitUntil: waitUntil ?? "load" }, 35000)
+      )
   );
 
   server.tool(
@@ -88,10 +102,18 @@ export function registerTabTools(server, hub) {
     {
       tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
       bypassCache: z.boolean().optional().describe("Hard reload ignoring browser cache (default false)"),
+      waitUntil: z
+        .enum(["load", "domcontentloaded"])
+        .optional()
+        .describe("Wait until full 'load' (default) or faster 'domcontentloaded'"),
     },
-    ({ tabId, bypassCache }) =>
+    ({ tabId, bypassCache, waitUntil }) =>
       withToolErrorHandling(() =>
-        hub.callExtension("reload_tab", { tabId, bypassCache: bypassCache ?? false }, 35000)
+        hub.callExtension(
+          "reload_tab",
+          { tabId, bypassCache: bypassCache ?? false, waitUntil: waitUntil ?? "load" },
+          35000
+        )
       )
   );
 

@@ -298,7 +298,10 @@ export async function broadcastHudToActiveTabs() {
             tab.id,
             {
               type: "hud_state",
-              payload: snapshot,
+              payload: {
+                ...snapshot,
+                currentTabAuthorized: isTabAuthorized(tab.id),
+              },
             },
             { frameId: 0 }
           )
@@ -327,6 +330,7 @@ export async function loadInitialState() {
     "protectedDomains",
     "guardSensitiveActions",
     "allowedTabsOnly",
+    "authorizedTabIds",
   ]);
   if (typeof stored.wsUrl === "string" && stored.wsUrl.trim()) {
     runtimeState.wsUrl = stored.wsUrl.trim();
@@ -362,6 +366,19 @@ export async function loadInitialState() {
   }
   if (typeof stored.allowedTabsOnly === "boolean") {
     runtimeState.allowedTabsOnly = stored.allowedTabsOnly;
+  }
+  if (Array.isArray(stored.authorizedTabIds)) {
+    try {
+      const openTabs = await chrome.tabs.query({});
+      const openIdSet = new Set(openTabs.map((t) => t.id).filter((id) => typeof id === "number"));
+      for (const id of stored.authorizedTabIds) {
+        if (typeof id === "number" && openIdSet.has(id)) {
+          authorizedTabIds.add(id);
+        }
+      }
+    } catch {
+      // 忽略启动阶段标签查询异常
+    }
   }
   await syncExtensionBadge();
 }

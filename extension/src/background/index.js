@@ -41,9 +41,37 @@ initTabTrackingListeners();
  */
 const MESSAGE_HANDLERS = {
   /** 获取当前 HUD 与连接状态快照 */
-  hud_get_state(_msg, sendResponse) {
-    sendResponse(getHudSnapshot());
+  hud_get_state(_msg, sendResponse, sender) {
+    const snap = getHudSnapshot();
+    if (typeof sender?.tab?.id === "number") {
+      snap.currentTabAuthorized = isTabAuthorized(sender.tab.id);
+    }
+    sendResponse(snap);
     return false;
+  },
+
+  /** 在页内 HUD 一键授权或撤销当前标签页 */
+  hud_toggle_tab_auth(_msg, sendResponse, sender) {
+    const tabId = sender?.tab?.id;
+    if (typeof tabId !== "number") {
+      sendResponse(getHudSnapshot());
+      return false;
+    }
+    (async () => {
+      if (isTabAuthorized(tabId) && runtimeState.allowedTabsOnly) {
+        revokeTabAuthorization(tabId);
+        pushActionLog("idle", `已撤销标签页 #${tabId} 授权`);
+      } else {
+        authorizeTab(tabId);
+        if (runtimeState.allowedTabsOnly) {
+          await assignTabToBridgeGroup(tabId);
+        }
+        pushActionLog("idle", `已授权 AI 操控标签页 #${tabId}`);
+      }
+      await persistAndBroadcastState();
+      sendResponse({ ...getHudSnapshot(), currentTabAuthorized: isTabAuthorized(tabId) });
+    })();
+    return true;
   },
 
   /** 切换人工暂停 / 恢复接管状态（恢复时自动放行当前标签页域名） */
@@ -215,10 +243,10 @@ const MESSAGE_HANDLERS = {
   },
 };
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
   const handler = MESSAGE_HANDLERS[msg.type];
-  return handler ? handler(msg, sendResponse) : false;
+  return handler ? handler(msg, sendResponse, sender) : false;
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {

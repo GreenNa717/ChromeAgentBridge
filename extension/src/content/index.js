@@ -24,6 +24,8 @@ function createChildFrameHudStub() {
     highlightElement(el) {
       return el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
     },
+    async showAnnotations() {},
+    clearAnnotations() {},
     async setOverlayHidden() {},
   };
 }

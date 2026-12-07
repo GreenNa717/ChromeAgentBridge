@@ -53,6 +53,8 @@ export class HudOverlayController {
     this.shadow.innerHTML = `
       <style>${buildHudStylesheet()}</style>
 
+      <div id="agy-som-layer"></div>
+
       <div id="agy-highlight">
         <div id="agy-highlight-badge">BRIDGE</div>
       </div>
@@ -74,6 +76,7 @@ export class HudOverlayController {
         </div>
 
         <div class="agy-actions">
+          <button id="agy-auth-btn" class="agy-btn" style="display:none;" title="在标签页隔离模式下授权/撤销当前页">授权</button>
           <button id="agy-dock-btn" class="agy-btn" title="切换停靠位置（底部 / 顶部 / 右侧）">底部</button>
           <button id="agy-logs-btn" class="agy-btn" title="展开/收起操作日志">日志</button>
           <button id="agy-pause-btn" class="agy-btn pause" title="暂停/恢复 AI 操控">暂停</button>
@@ -90,6 +93,7 @@ export class HudOverlayController {
       </div>
     `;
 
+    this.somLayerEl = this.shadow.getElementById("agy-som-layer");
     this.highlightEl = this.shadow.getElementById("agy-highlight");
     this.highlightBadgeEl = this.shadow.getElementById("agy-highlight-badge");
     this.cursorEl = this.shadow.getElementById("agy-cursor");
@@ -99,6 +103,7 @@ export class HudOverlayController {
     this.dotEl = this.shadow.getElementById("agy-dot");
     this.titleTextEl = this.shadow.getElementById("agy-title-text");
     this.currentMsgEl = this.shadow.getElementById("agy-current-msg");
+    this.authBtnEl = this.shadow.getElementById("agy-auth-btn");
     this.dockBtnEl = this.shadow.getElementById("agy-dock-btn");
     this.logsBtnEl = this.shadow.getElementById("agy-logs-btn");
     this.pauseBtnEl = this.shadow.getElementById("agy-pause-btn");
@@ -173,6 +178,10 @@ export class HudOverlayController {
    * 绑定 HUD 按钮交互与存储增量同步事件
    */
   bindUiEvents() {
+    this.authBtnEl.addEventListener("click", () => {
+      this.safeSendMessage({ type: "hud_toggle_tab_auth" }, (s) => this.renderState(s));
+    });
+
     this.dockBtnEl.addEventListener("click", () => {
       const order = ["bottom", "top", "right"];
       const nextDock = order[(order.indexOf(this.currentDock) + 1) % order.length];
@@ -347,6 +356,17 @@ export class HudOverlayController {
     this.dockBtnEl.textContent = dockLabels[this.currentDock];
     this.logsBtnEl.style.display = this.currentDock === "right" ? "none" : "inline-block";
 
+    if (this.authBtnEl) {
+      if (state.allowedTabsOnly) {
+        this.authBtnEl.style.display = "inline-block";
+        const isAuth = state.currentTabAuthorized !== false;
+        this.authBtnEl.textContent = isAuth ? "已授权" : "授权此页";
+        this.authBtnEl.className = isAuth ? "agy-btn resume" : "agy-btn pause";
+      } else {
+        this.authBtnEl.style.display = "none";
+      }
+    }
+
     let dotClass = "offline";
     let statusLabel = "未连接";
     if (state.paused) {
@@ -489,12 +509,64 @@ export class HudOverlayController {
   }
 
   /**
-   * 隐藏或恢复整个 HUD 宿主层（截图裁剪时调用），隐藏后等待一帧重绘保证截图干净
-   * @param {boolean} hidden 是否隐藏
+   * 临时在页面叠加 Set-of-Mark 视觉编号标注（供截图识别使用）
+   * @param {Array<{ uid: string, rect: { left: number, top: number, width: number, height: number } }>} items 标注条目
    * @returns {Promise<void>}
    */
-  async setOverlayHidden(hidden) {
-    this.host.style.display = hidden ? "none" : "block";
+  async showAnnotations(items) {
+    if (!this.somLayerEl) return;
+    this.mountHost();
+    this.somLayerEl.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const item of items) {
+      const box = document.createElement("div");
+      box.className = "agy-som-box";
+      box.style.left = `${Math.max(0, Math.round(item.rect.left))}px`;
+      box.style.top = `${Math.max(0, Math.round(item.rect.top))}px`;
+      box.style.width = `${Math.max(10, Math.round(item.rect.width))}px`;
+      box.style.height = `${Math.max(10, Math.round(item.rect.height))}px`;
+
+      const tag = document.createElement("span");
+      tag.className = "agy-som-tag";
+      tag.textContent = item.uid;
+      if (item.rect.top < 18) {
+        tag.style.top = "0px";
+      }
+      box.appendChild(tag);
+      frag.appendChild(box);
+    }
+    this.somLayerEl.appendChild(frag);
+    this.somLayerEl.classList.add("visible");
+    await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  }
+
+  /**
+   * 清除临时 Set-of-Mark 视觉编号标注层
+   */
+  clearAnnotations() {
+    if (!this.somLayerEl) return;
+    this.somLayerEl.classList.remove("visible");
+    this.somLayerEl.innerHTML = "";
+  }
+
+  /**
+   * 隐藏或恢复 HUD 栏与虚拟光标（截图时调用，支持保留标注层）
+   * @param {boolean} hidden 是否隐藏
+   * @param {boolean} [keepAnnotations=false] 是否保留 Set-of-Mark 标注层可见
+   * @returns {Promise<void>}
+   */
+  async setOverlayHidden(hidden, keepAnnotations = false) {
+    if (keepAnnotations) {
+      const val = hidden ? "none" : "";
+      this.hudEl.style.display = val;
+      this.cursorEl.style.display = val;
+      this.highlightEl.style.display = val;
+      if (!hidden) {
+        this.host.style.display = "block";
+      }
+    } else {
+      this.host.style.display = hidden ? "none" : "block";
+    }
     if (hidden) {
       await new Promise((resolve) => requestAnimationFrame(() => resolve()));
     }

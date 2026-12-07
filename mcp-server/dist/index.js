@@ -45,6 +45,7 @@ var BridgeHubManager = class {
     this.readyWaiters = [];
     this.pendingRequests = /* @__PURE__ */ new Map();
     this.wsWatchdogTimer = null;
+    this.stopping = false;
   }
   /**
    * 获取当前本机服务的基础 WebSocket 地址
@@ -77,6 +78,7 @@ var BridgeHubManager = class {
    * 启动 Hub 服务；若端口已被占用则自动转入 Peer 中继模式
    */
   start() {
+    this.stopping = false;
     this.cleanupHubServers();
     const httpServer = http.createServer((req, res) => {
       this.handleHttpRequest(req, res);
@@ -134,6 +136,14 @@ var BridgeHubManager = class {
   startWsWatchdog() {
     this.stopWsWatchdog();
     this.wsWatchdogTimer = setInterval(() => {
+      if (this.peerRouteMap.size > 0) {
+        const now = Date.now();
+        for (const [reqId, route] of this.peerRouteMap.entries()) {
+          if (!route || now - route.createdAt > 7e4) {
+            this.peerRouteMap.delete(reqId);
+          }
+        }
+      }
       if (!this.wss) return;
       for (const client of this.wss.clients) {
         if (client.isAlive === false) {
@@ -188,19 +198,31 @@ var BridgeHubManager = class {
    * @returns {Promise<void>}
    */
   async stop() {
+    this.stopping = true;
     if (this.peerReconnectTimer) {
       clearTimeout(this.peerReconnectTimer);
       this.peerReconnectTimer = null;
     }
     this.rejectAllPending("Bridge hub stopping.");
+    const ext = this.activeExtension;
+    this.activeExtension = null;
     try {
-      this.activeExtension?.close(1e3, "Server shutting down");
+      ext?.close(1e3, "Server shutting down");
     } catch {
     }
+    const peer = this.peerSocket;
+    this.peerSocket = null;
     try {
-      this.peerSocket?.close(1e3, "Peer shutting down");
+      peer?.close(1e3, "Peer shutting down");
     } catch {
     }
+    for (const peerClient of this.peerClients) {
+      try {
+        peerClient.close(1e3, "Server shutting down");
+      } catch {
+      }
+    }
+    this.peerClients.clear();
     this.cleanupHubServers();
   }
   /**
@@ -391,10 +413,11 @@ var BridgeHubManager = class {
         return;
       }
       if (msg.type === "response" && msg.requestId) {
-        const targetPeer = this.peerRouteMap.get(msg.requestId);
-        if (targetPeer) {
+        const route = this.peerRouteMap.get(msg.requestId);
+        if (route) {
           this.peerRouteMap.delete(msg.requestId);
-          if (targetPeer.readyState === WebSocket.OPEN) {
+          const targetPeer = route.ws;
+          if (targetPeer && targetPeer.readyState === WebSocket.OPEN) {
             targetPeer.send(JSON.stringify(msg));
           }
           return;
@@ -415,8 +438,9 @@ var BridgeHubManager = class {
       this.activeExtension = null;
       console.error("[chrome-agent-bridge] Chrome \u6269\u5C55\u5DF2\u65AD\u5F00");
       this.rejectAllPending("Chrome extension disconnected while executing command.");
-      for (const [reqId, targetPeer] of this.peerRouteMap.entries()) {
-        if (targetPeer.readyState === WebSocket.OPEN) {
+      for (const [reqId, route] of this.peerRouteMap.entries()) {
+        const targetPeer = route?.ws;
+        if (targetPeer && targetPeer.readyState === WebSocket.OPEN) {
           targetPeer.send(
             JSON.stringify({
               type: "response",
@@ -481,7 +505,7 @@ var BridgeHubManager = class {
           );
           return;
         }
-        this.peerRouteMap.set(msg.requestId, peerWs);
+        this.peerRouteMap.set(msg.requestId, { ws: peerWs, createdAt: Date.now() });
         try {
           this.activeExtension.send(JSON.stringify(msg));
         } catch (err) {
@@ -499,8 +523,8 @@ var BridgeHubManager = class {
     });
     peerWs.on("close", () => {
       this.peerClients.delete(peerWs);
-      for (const [reqId, owner] of this.peerRouteMap.entries()) {
-        if (owner === peerWs) this.peerRouteMap.delete(reqId);
+      for (const [reqId, route] of this.peerRouteMap.entries()) {
+        if (route?.ws === peerWs) this.peerRouteMap.delete(reqId);
       }
     });
   }
@@ -544,10 +568,10 @@ var BridgeHubManager = class {
       if (this.peerSocket !== ws) return;
       this.peerSocket = null;
       this.rejectAllPending("Hub connection closed; reconnecting...");
-      if (!this.peerReconnectTimer) {
+      if (!this.stopping && !this.peerReconnectTimer) {
         this.peerReconnectTimer = setTimeout(() => {
           this.peerReconnectTimer = null;
-          this.start();
+          if (!this.stopping) this.start();
         }, this.config.peerReconnectDelayMs);
       }
     });
@@ -813,10 +837,15 @@ function registerTabTools(server, hub) {
     "Open a new tab in your desktop Chrome browser, load the URL, and wait for initial load.",
     {
       url: z2.string().describe("URL to open (e.g. https://modelscope.cn)"),
-      active: z2.boolean().optional().describe("Bring new tab to foreground (default true)")
+      active: z2.boolean().optional().describe("Bring new tab to foreground (default true)"),
+      waitUntil: z2.enum(["load", "domcontentloaded"]).optional().describe("Wait until full 'load' (default) or faster 'domcontentloaded'")
     },
-    ({ url, active }) => withToolErrorHandling(
-      () => hub.callExtension("open_tab", { url, active: active ?? true }, 35e3)
+    ({ url, active, waitUntil }) => withToolErrorHandling(
+      () => hub.callExtension(
+        "open_tab",
+        { url, active: active ?? true, waitUntil: waitUntil ?? "load" },
+        35e3
+      )
     )
   );
   server.tool(
@@ -824,9 +853,12 @@ function registerTabTools(server, hub) {
     "Navigate an existing Chrome tab (or the current active tab) to a URL and wait for load.",
     {
       url: z2.string().describe("Target URL"),
-      tabId: z2.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab")
+      tabId: z2.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
+      waitUntil: z2.enum(["load", "domcontentloaded"]).optional().describe("Wait until full 'load' (default) or faster 'domcontentloaded'")
     },
-    ({ url, tabId }) => withToolErrorHandling(() => hub.callExtension("navigate", { url, tabId }, 35e3))
+    ({ url, tabId, waitUntil }) => withToolErrorHandling(
+      () => hub.callExtension("navigate", { url, tabId, waitUntil: waitUntil ?? "load" }, 35e3)
+    )
   );
   server.tool(
     "chrome_select_tab",
@@ -849,10 +881,15 @@ function registerTabTools(server, hub) {
     "Reload an existing Chrome tab (or the current active tab) and wait for page load.",
     {
       tabId: z2.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
-      bypassCache: z2.boolean().optional().describe("Hard reload ignoring browser cache (default false)")
+      bypassCache: z2.boolean().optional().describe("Hard reload ignoring browser cache (default false)"),
+      waitUntil: z2.enum(["load", "domcontentloaded"]).optional().describe("Wait until full 'load' (default) or faster 'domcontentloaded'")
     },
-    ({ tabId, bypassCache }) => withToolErrorHandling(
-      () => hub.callExtension("reload_tab", { tabId, bypassCache: bypassCache ?? false }, 35e3)
+    ({ tabId, bypassCache, waitUntil }) => withToolErrorHandling(
+      () => hub.callExtension(
+        "reload_tab",
+        { tabId, bypassCache: bypassCache ?? false, waitUntil: waitUntil ?? "load" },
+        35e3
+      )
     )
   );
   server.tool(
@@ -926,6 +963,7 @@ function registerInspectTools(server, hub) {
       format: z3.enum(["jpeg", "png"]).optional().describe("Image format (default png when cropping, jpeg for full viewport)"),
       quality: z3.number().int().min(20).max(100).optional().describe("JPEG quality 20-100 (default 85)"),
       hideOverlay: z3.boolean().optional().describe("Temporarily hide the HUD overlay during capture (default true when cropping or fullPage)"),
+      annotate: z3.boolean().optional().describe("Overlay temporary Set-of-Mark uid badges (e1, e2...) on visible interactive elements during capture for visual grounding (default false)"),
       fullPage: z3.boolean().optional().describe("Capture the entire scrollable page via CDP Page.captureScreenshot (ignored if uid/selector/clip is provided)"),
       autoDetach: z3.boolean().optional().describe("Automatically detach temporary CDP debugger after fullPage screenshot (default true)")
     },
@@ -946,6 +984,7 @@ function registerInspectTools(server, hub) {
                 title: res.title,
                 url: res.url,
                 cropped: res.cropped,
+                annotated: Boolean(res.annotated),
                 fullPage: Boolean(res.fullPage),
                 clip: res.clip,
                 scale: res.scale,

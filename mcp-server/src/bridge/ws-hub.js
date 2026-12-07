@@ -52,6 +52,8 @@ export class BridgeHubManager {
     this.pendingRequests = new Map();
     /** WebSocket 死链检测心跳定时器 */
     this.wsWatchdogTimer = null;
+    /** 是否处于主动停止阶段（防止 stop() 后触发 Peer 重连） */
+    this.stopping = false;
   }
 
   /**
@@ -88,6 +90,7 @@ export class BridgeHubManager {
    * 启动 Hub 服务；若端口已被占用则自动转入 Peer 中继模式
    */
   start() {
+    this.stopping = false;
     this.cleanupHubServers();
 
     const httpServer = http.createServer((req, res) => {
@@ -155,6 +158,14 @@ export class BridgeHubManager {
   startWsWatchdog() {
     this.stopWsWatchdog();
     this.wsWatchdogTimer = setInterval(() => {
+      if (this.peerRouteMap.size > 0) {
+        const now = Date.now();
+        for (const [reqId, route] of this.peerRouteMap.entries()) {
+          if (!route || now - route.createdAt > 70000) {
+            this.peerRouteMap.delete(reqId);
+          }
+        }
+      }
       if (!this.wss) return;
       for (const client of this.wss.clients) {
         if (client.isAlive === false) {
@@ -216,21 +227,34 @@ export class BridgeHubManager {
    * @returns {Promise<void>}
    */
   async stop() {
+    this.stopping = true;
     if (this.peerReconnectTimer) {
       clearTimeout(this.peerReconnectTimer);
       this.peerReconnectTimer = null;
     }
     this.rejectAllPending("Bridge hub stopping.");
+    const ext = this.activeExtension;
+    this.activeExtension = null;
     try {
-      this.activeExtension?.close(1000, "Server shutting down");
+      ext?.close(1000, "Server shutting down");
     } catch {
       // 忽略
     }
+    const peer = this.peerSocket;
+    this.peerSocket = null;
     try {
-      this.peerSocket?.close(1000, "Peer shutting down");
+      peer?.close(1000, "Peer shutting down");
     } catch {
       // 忽略
     }
+    for (const peerClient of this.peerClients) {
+      try {
+        peerClient.close(1000, "Server shutting down");
+      } catch {
+        // 忽略
+      }
+    }
+    this.peerClients.clear();
     this.cleanupHubServers();
   }
 
@@ -441,10 +465,11 @@ export class BridgeHubManager {
       }
 
       if (msg.type === "response" && msg.requestId) {
-        const targetPeer = this.peerRouteMap.get(msg.requestId);
-        if (targetPeer) {
+        const route = this.peerRouteMap.get(msg.requestId);
+        if (route) {
           this.peerRouteMap.delete(msg.requestId);
-          if (targetPeer.readyState === WebSocket.OPEN) {
+          const targetPeer = route.ws;
+          if (targetPeer && targetPeer.readyState === WebSocket.OPEN) {
             targetPeer.send(JSON.stringify(msg));
           }
           return;
@@ -469,8 +494,9 @@ export class BridgeHubManager {
       console.error("[chrome-agent-bridge] Chrome 扩展已断开");
       this.rejectAllPending("Chrome extension disconnected while executing command.");
 
-      for (const [reqId, targetPeer] of this.peerRouteMap.entries()) {
-        if (targetPeer.readyState === WebSocket.OPEN) {
+      for (const [reqId, route] of this.peerRouteMap.entries()) {
+        const targetPeer = route?.ws;
+        if (targetPeer && targetPeer.readyState === WebSocket.OPEN) {
           targetPeer.send(
             JSON.stringify({
               type: "response",
@@ -541,7 +567,7 @@ export class BridgeHubManager {
           return;
         }
 
-        this.peerRouteMap.set(msg.requestId, peerWs);
+        this.peerRouteMap.set(msg.requestId, { ws: peerWs, createdAt: Date.now() });
         try {
           this.activeExtension.send(JSON.stringify(msg));
         } catch (err) {
@@ -560,8 +586,8 @@ export class BridgeHubManager {
 
     peerWs.on("close", () => {
       this.peerClients.delete(peerWs);
-      for (const [reqId, owner] of this.peerRouteMap.entries()) {
-        if (owner === peerWs) this.peerRouteMap.delete(reqId);
+      for (const [reqId, route] of this.peerRouteMap.entries()) {
+        if (route?.ws === peerWs) this.peerRouteMap.delete(reqId);
       }
     });
   }
@@ -616,10 +642,10 @@ export class BridgeHubManager {
       if (this.peerSocket !== ws) return;
       this.peerSocket = null;
       this.rejectAllPending("Hub connection closed; reconnecting...");
-      if (!this.peerReconnectTimer) {
+      if (!this.stopping && !this.peerReconnectTimer) {
         this.peerReconnectTimer = setTimeout(() => {
           this.peerReconnectTimer = null;
-          this.start();
+          if (!this.stopping) this.start();
         }, this.config.peerReconnectDelayMs);
       }
     });

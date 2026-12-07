@@ -87,6 +87,7 @@ export async function captureTabScreenshot(tab, params, frameOffset, sendToTab, 
 
   const hasClip = Boolean(params.uid || params.selector || params.clip);
   const isFullPage = Boolean(params.fullPage) && !hasClip;
+  const shouldAnnotate = Boolean(params.annotate) && !hasClip && !isFullPage;
   const format = params.format || (hasClip ? "png" : "jpeg");
   const quality = params.quality ?? 85;
   const scale = params.scale ?? (hasClip ? 2 : 1);
@@ -118,14 +119,29 @@ export async function captureTabScreenshot(tab, params, frameOffset, sendToTab, 
     };
   }
 
-  const shouldHideOverlay = params.hideOverlay ?? (hasClip || isFullPage);
+  let annotatedCount = 0;
+  if (shouldAnnotate) {
+    const annRes = await sendToTab(
+      tab.id,
+      {
+        type: "dom_action",
+        action: "set_annotation_badges",
+        params: { enabled: true },
+      },
+      true,
+      0
+    ).catch(() => null);
+    annotatedCount = annRes?.count || 0;
+  }
+
+  const shouldHideOverlay = params.hideOverlay ?? (hasClip || isFullPage || shouldAnnotate);
   if (shouldHideOverlay) {
     await sendToTab(
       tab.id,
       {
         type: "dom_action",
         action: "set_overlay_hidden",
-        params: { hidden: true },
+        params: { hidden: true, keepAnnotations: shouldAnnotate },
       },
       true,
       0
@@ -155,7 +171,7 @@ export async function captureTabScreenshot(tab, params, frameOffset, sendToTab, 
           {
             type: "dom_action",
             action: "set_overlay_hidden",
-            params: { hidden: false },
+            params: { hidden: false, keepAnnotations: false },
           },
           false,
           0
@@ -171,13 +187,25 @@ export async function captureTabScreenshot(tab, params, frameOffset, sendToTab, 
       captureFormat === "jpeg" ? { format: "jpeg", quality } : { format: "png" };
     rawDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, captureOpts);
   } finally {
+    if (shouldAnnotate) {
+      sendToTab(
+        tab.id,
+        {
+          type: "dom_action",
+          action: "set_annotation_badges",
+          params: { enabled: false },
+        },
+        false,
+        0
+      ).catch(() => {});
+    }
     if (shouldHideOverlay) {
       sendToTab(
         tab.id,
         {
           type: "dom_action",
           action: "set_overlay_hidden",
-          params: { hidden: false },
+          params: { hidden: false, keepAnnotations: shouldAnnotate },
         },
         false,
         0
@@ -215,6 +243,8 @@ export async function captureTabScreenshot(tab, params, frameOffset, sendToTab, 
     title: tab.title,
     url: tab.url,
     cropped: false,
+    annotated: shouldAnnotate && annotatedCount > 0,
+    annotatedCount,
     mimeType: format === "png" ? "image/png" : "image/jpeg",
     base64,
   };

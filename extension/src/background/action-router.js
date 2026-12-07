@@ -318,20 +318,25 @@ export async function resolveTab(tabId) {
 }
 
 /**
- * 等待标签页初次加载完成（带最大超时保护）
+ * 等待标签页加载完成（支持 `load` 或更快的 `domcontentloaded`，带最大超时保护）
  * @param {number} tabId 标签页 ID
  * @param {number} [timeoutMs=15000] 超时时间
+ * @param {"load" | "domcontentloaded"} [waitUntil="load"] 等待就绪阶段
  * @returns {Promise<chrome.tabs.Tab | { id: number }>}
  */
-function waitForTabLoad(tabId, timeoutMs = 15000) {
+function waitForTabLoad(tabId, timeoutMs = 15000, waitUntil = "load") {
   return new Promise((resolve) => {
     let finished = false;
+    const fastDomMode = waitUntil === "domcontentloaded";
 
     const done = async () => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(onUpdated);
+      if (chrome.webNavigation?.onDOMContentLoaded) {
+        chrome.webNavigation.onDOMContentLoaded.removeListener(onDomLoaded);
+      }
       try {
         const tab = await chrome.tabs.get(tabId);
         resolve(tab);
@@ -346,8 +351,17 @@ function waitForTabLoad(tabId, timeoutMs = 15000) {
       }
     };
 
+    const onDomLoaded = (details) => {
+      if (fastDomMode && details?.tabId === tabId && details?.frameId === 0) {
+        setTimeout(done, 40);
+      }
+    };
+
     const timer = setTimeout(done, timeoutMs);
     chrome.tabs.onUpdated.addListener(onUpdated);
+    if (fastDomMode && chrome.webNavigation?.onDOMContentLoaded) {
+      chrome.webNavigation.onDOMContentLoaded.addListener(onDomLoaded);
+    }
 
     chrome.tabs
       .get(tabId)
@@ -864,7 +878,7 @@ export async function handleAction(action, params) {
         await assignTabToBridgeGroup(created.id);
       }
       runtimeState.lastControlledTabId = created.id;
-      const loaded = await waitForTabLoad(created.id);
+      const loaded = await waitForTabLoad(created.id, 15000, params.waitUntil || "load");
       pushActionLog("done", `已打开: ${loaded.title || loaded.url || params.url}`);
       schedulePersistAndBroadcast();
       return {
@@ -880,7 +894,7 @@ export async function handleAction(action, params) {
       pushActionLog("working", `正在跳转: ${params.url}`);
       schedulePersistAndBroadcast(0);
       await chrome.tabs.update(tab.id, { url: params.url });
-      const loaded = await waitForTabLoad(tab.id);
+      const loaded = await waitForTabLoad(tab.id, 15000, params.waitUntil || "load");
       pushActionLog("done", `已加载: ${loaded.title || loaded.url || params.url}`);
       schedulePersistAndBroadcast();
       return {
@@ -896,7 +910,7 @@ export async function handleAction(action, params) {
       pushActionLog("working", `正在刷新页面: ${tab.title || tab.url}`);
       schedulePersistAndBroadcast(0);
       await chrome.tabs.reload(tab.id, { bypassCache: Boolean(params.bypassCache) });
-      const loaded = await waitForTabLoad(tab.id);
+      const loaded = await waitForTabLoad(tab.id, 15000, params.waitUntil || "load");
       pushActionLog("done", `已刷新: ${loaded.title || loaded.url}`);
       schedulePersistAndBroadcast();
       return {

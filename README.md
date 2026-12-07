@@ -53,9 +53,9 @@ ChromeAgentBridge/
 | --- | --- |
 | `chrome_list_tabs` | 列出桌面 Chrome 所有已打开标签页（含隔离模式授权状态） |
 | `chrome_search_tabs` | 按标题、URL 与可选正文内容并发检索所有已打开标签页 |
-| `chrome_open_tab` | 打开新标签页并等待初次加载完成 |
-| `chrome_navigate` | 导航指定或当前活跃标签页到目标 URL 并等待加载 |
-| `chrome_reload_tab` | 刷新标签页（支持 `bypassCache` 强制跳过缓存） |
+| `chrome_open_tab` | 打开新标签页并等待加载完成（支持 `waitUntil: "domcontentloaded"` 快速返回） |
+| `chrome_navigate` | 导航指定或当前活跃标签页到目标 URL（支持 `waitUntil: "domcontentloaded"`） |
+| `chrome_reload_tab` | 刷新标签页（支持 `bypassCache` 强制跳过缓存与 `waitUntil`） |
 | `chrome_history` | 历史记录后退（`back`）或前进（`forward`） |
 | `chrome_select_tab` | 激活并聚焦指定 `tabId` 标签页 |
 | `chrome_close_tab` | 关闭指定 `tabId` 标签页 |
@@ -65,7 +65,7 @@ ChromeAgentBridge/
 | --- | --- |
 | `chrome_snapshot` | 采集交互元素（含跨 iframe、开放 Shadow DOM 及 `checked`/`expanded`/`selected` 状态）与滚动容器 `uid`，支持 `viewportOnly` 与 `compact`（精简无障碍语义视图） |
 | `chrome_get_text` | 读取整页或指定 CSS 选择器（支持 `>>>` 穿透 Shadow DOM）的可见文本 |
-| `chrome_screenshot` | 截取可见视口、局部元素裁剪放大，或 `fullPage: true` 整页长截图 |
+| `chrome_screenshot` | 截取可见视口、局部元素裁剪放大、`annotate: true` 视觉编号标注（Set-of-Mark），或 `fullPage: true` 整页长截图 |
 
 ### 交互与批处理（`action-tools.js`）
 | 工具名 | 说明 |

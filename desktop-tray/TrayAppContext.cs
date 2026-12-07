@@ -274,6 +274,10 @@ namespace ChromeAgentBridgeTray
         {
             if (_mainForm.IsDisposed) return;
             UpdateAutoStartMenuCheck();
+            if (_mainForm.Visible)
+            {
+                _mainForm.ApplyStatusFromHost(status);
+            }
 
             int nextState;
             if (!status.Reachable) nextState = 0;

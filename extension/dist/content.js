@@ -50,6 +50,35 @@
     }
     #agy-highlight.visible { opacity: 1; }
 
+    /* Set-of-Mark \u622A\u56FE\u4E34\u65F6\u89C6\u89C9\u7F16\u53F7\u5C42 */
+    #agy-som-layer {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      display: none;
+    }
+    #agy-som-layer.visible { display: block; }
+    .agy-som-box {
+      position: fixed;
+      border: 1.5px solid #ef4444;
+      background: rgba(239, 68, 68, 0.06);
+      border-radius: 3px;
+    }
+    .agy-som-tag {
+      position: absolute;
+      top: -15px;
+      left: -1px;
+      background: #dc2626;
+      color: #ffffff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1;
+      padding: 2px 5px;
+      border-radius: 3px;
+      white-space: nowrap;
+    }
+
     #agy-highlight-badge {
       position: absolute;
       left: 0;
@@ -322,6 +351,8 @@
       this.shadow.innerHTML = `
       <style>${buildHudStylesheet()}</style>
 
+      <div id="agy-som-layer"></div>
+
       <div id="agy-highlight">
         <div id="agy-highlight-badge">BRIDGE</div>
       </div>
@@ -343,6 +374,7 @@
         </div>
 
         <div class="agy-actions">
+          <button id="agy-auth-btn" class="agy-btn" style="display:none;" title="\u5728\u6807\u7B7E\u9875\u9694\u79BB\u6A21\u5F0F\u4E0B\u6388\u6743/\u64A4\u9500\u5F53\u524D\u9875">\u6388\u6743</button>
           <button id="agy-dock-btn" class="agy-btn" title="\u5207\u6362\u505C\u9760\u4F4D\u7F6E\uFF08\u5E95\u90E8 / \u9876\u90E8 / \u53F3\u4FA7\uFF09">\u5E95\u90E8</button>
           <button id="agy-logs-btn" class="agy-btn" title="\u5C55\u5F00/\u6536\u8D77\u64CD\u4F5C\u65E5\u5FD7">\u65E5\u5FD7</button>
           <button id="agy-pause-btn" class="agy-btn pause" title="\u6682\u505C/\u6062\u590D AI \u64CD\u63A7">\u6682\u505C</button>
@@ -358,6 +390,7 @@
         </div>
       </div>
     `;
+      this.somLayerEl = this.shadow.getElementById("agy-som-layer");
       this.highlightEl = this.shadow.getElementById("agy-highlight");
       this.highlightBadgeEl = this.shadow.getElementById("agy-highlight-badge");
       this.cursorEl = this.shadow.getElementById("agy-cursor");
@@ -367,6 +400,7 @@
       this.dotEl = this.shadow.getElementById("agy-dot");
       this.titleTextEl = this.shadow.getElementById("agy-title-text");
       this.currentMsgEl = this.shadow.getElementById("agy-current-msg");
+      this.authBtnEl = this.shadow.getElementById("agy-auth-btn");
       this.dockBtnEl = this.shadow.getElementById("agy-dock-btn");
       this.logsBtnEl = this.shadow.getElementById("agy-logs-btn");
       this.pauseBtnEl = this.shadow.getElementById("agy-pause-btn");
@@ -434,6 +468,9 @@
      * 绑定 HUD 按钮交互与存储增量同步事件
      */
     bindUiEvents() {
+      this.authBtnEl.addEventListener("click", () => {
+        this.safeSendMessage({ type: "hud_toggle_tab_auth" }, (s) => this.renderState(s));
+      });
       this.dockBtnEl.addEventListener("click", () => {
         const order = ["bottom", "top", "right"];
         const nextDock = order[(order.indexOf(this.currentDock) + 1) % order.length];
@@ -588,6 +625,16 @@
       const dockLabels = { bottom: "\u5E95\u90E8", top: "\u9876\u90E8", right: "\u53F3\u4FA7" };
       this.dockBtnEl.textContent = dockLabels[this.currentDock];
       this.logsBtnEl.style.display = this.currentDock === "right" ? "none" : "inline-block";
+      if (this.authBtnEl) {
+        if (state.allowedTabsOnly) {
+          this.authBtnEl.style.display = "inline-block";
+          const isAuth = state.currentTabAuthorized !== false;
+          this.authBtnEl.textContent = isAuth ? "\u5DF2\u6388\u6743" : "\u6388\u6743\u6B64\u9875";
+          this.authBtnEl.className = isAuth ? "agy-btn resume" : "agy-btn pause";
+        } else {
+          this.authBtnEl.style.display = "none";
+        }
+      }
       let dotClass = "offline";
       let statusLabel = "\u672A\u8FDE\u63A5";
       if (state.paused) {
@@ -714,12 +761,61 @@
       return rect;
     }
     /**
-     * 隐藏或恢复整个 HUD 宿主层（截图裁剪时调用），隐藏后等待一帧重绘保证截图干净
-     * @param {boolean} hidden 是否隐藏
+     * 临时在页面叠加 Set-of-Mark 视觉编号标注（供截图识别使用）
+     * @param {Array<{ uid: string, rect: { left: number, top: number, width: number, height: number } }>} items 标注条目
      * @returns {Promise<void>}
      */
-    async setOverlayHidden(hidden) {
-      this.host.style.display = hidden ? "none" : "block";
+    async showAnnotations(items) {
+      if (!this.somLayerEl) return;
+      this.mountHost();
+      this.somLayerEl.innerHTML = "";
+      const frag = document.createDocumentFragment();
+      for (const item of items) {
+        const box = document.createElement("div");
+        box.className = "agy-som-box";
+        box.style.left = `${Math.max(0, Math.round(item.rect.left))}px`;
+        box.style.top = `${Math.max(0, Math.round(item.rect.top))}px`;
+        box.style.width = `${Math.max(10, Math.round(item.rect.width))}px`;
+        box.style.height = `${Math.max(10, Math.round(item.rect.height))}px`;
+        const tag = document.createElement("span");
+        tag.className = "agy-som-tag";
+        tag.textContent = item.uid;
+        if (item.rect.top < 18) {
+          tag.style.top = "0px";
+        }
+        box.appendChild(tag);
+        frag.appendChild(box);
+      }
+      this.somLayerEl.appendChild(frag);
+      this.somLayerEl.classList.add("visible");
+      await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    }
+    /**
+     * 清除临时 Set-of-Mark 视觉编号标注层
+     */
+    clearAnnotations() {
+      if (!this.somLayerEl) return;
+      this.somLayerEl.classList.remove("visible");
+      this.somLayerEl.innerHTML = "";
+    }
+    /**
+     * 隐藏或恢复 HUD 栏与虚拟光标（截图时调用，支持保留标注层）
+     * @param {boolean} hidden 是否隐藏
+     * @param {boolean} [keepAnnotations=false] 是否保留 Set-of-Mark 标注层可见
+     * @returns {Promise<void>}
+     */
+    async setOverlayHidden(hidden, keepAnnotations = false) {
+      if (keepAnnotations) {
+        const val = hidden ? "none" : "";
+        this.hudEl.style.display = val;
+        this.cursorEl.style.display = val;
+        this.highlightEl.style.display = val;
+        if (!hidden) {
+          this.host.style.display = "block";
+        }
+      } else {
+        this.host.style.display = hidden ? "none" : "block";
+      }
       if (hidden) {
         await new Promise((resolve) => requestAnimationFrame(() => resolve()));
       }
@@ -1546,8 +1642,32 @@
         };
       });
       this.registerAction("set_overlay_hidden", async (params) => {
-        await this.hud.setOverlayHidden(Boolean(params.hidden));
+        await this.hud.setOverlayHidden(Boolean(params.hidden), Boolean(params.keepAnnotations));
         return { hidden: Boolean(params.hidden) };
+      });
+      this.registerAction("set_annotation_badges", async (params) => {
+        if (!params.enabled) {
+          this.hud.clearAnnotations();
+          return { annotated: false, count: 0 };
+        }
+        if (this.snapshot.uidRegistry.size === 0) {
+          this.snapshot.takeSnapshot({ maxElements: 100, includeText: false, viewportOnly: true });
+        }
+        const maxBadges = Math.max(10, Math.min(120, params.maxBadges ?? 80));
+        const items = [];
+        for (const [uid, el] of this.snapshot.uidRegistry.entries()) {
+          if (items.length >= maxBadges) break;
+          if (!uid.startsWith("e") || !el || !el.isConnected) continue;
+          const vis = this.snapshot.getVisibleRect(el);
+          if (!vis) continue;
+          const { rect } = vis;
+          if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) {
+            continue;
+          }
+          items.push({ uid, rect });
+        }
+        await this.hud.showAnnotations(items);
+        return { annotated: true, count: items.length };
       });
       this.registerAction("prepare_click", async (params) => {
         const { el, cx, cy, label } = await this.resolveClickPoint(params);
@@ -2163,6 +2283,10 @@
       },
       highlightElement(el) {
         return el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      },
+      async showAnnotations() {
+      },
+      clearAnnotations() {
       },
       async setOverlayHidden() {
       }

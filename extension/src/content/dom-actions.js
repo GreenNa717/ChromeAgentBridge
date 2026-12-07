@@ -516,8 +516,38 @@ export class DomActionExecutor {
     });
 
     this.registerAction("set_overlay_hidden", async (params) => {
-      await this.hud.setOverlayHidden(Boolean(params.hidden));
+      await this.hud.setOverlayHidden(Boolean(params.hidden), Boolean(params.keepAnnotations));
       return { hidden: Boolean(params.hidden) };
+    });
+
+    this.registerAction("set_annotation_badges", async (params) => {
+      if (!params.enabled) {
+        this.hud.clearAnnotations();
+        return { annotated: false, count: 0 };
+      }
+      if (this.snapshot.uidRegistry.size === 0) {
+        this.snapshot.takeSnapshot({ maxElements: 100, includeText: false, viewportOnly: true });
+      }
+      const maxBadges = Math.max(10, Math.min(120, params.maxBadges ?? 80));
+      const items = [];
+      for (const [uid, el] of this.snapshot.uidRegistry.entries()) {
+        if (items.length >= maxBadges) break;
+        if (!uid.startsWith("e") || !el || !el.isConnected) continue;
+        const vis = this.snapshot.getVisibleRect(el);
+        if (!vis) continue;
+        const { rect } = vis;
+        if (
+          rect.bottom <= 0 ||
+          rect.right <= 0 ||
+          rect.top >= window.innerHeight ||
+          rect.left >= window.innerWidth
+        ) {
+          continue;
+        }
+        items.push({ uid, rect });
+      }
+      await this.hud.showAnnotations(items);
+      return { annotated: true, count: items.length };
     });
 
     this.registerAction("prepare_click", async (params) => {

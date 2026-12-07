@@ -168,7 +168,10 @@ async function broadcastHudToActiveTabs() {
           tab.id,
           {
             type: "hud_state",
-            payload: snapshot
+            payload: {
+              ...snapshot,
+              currentTabAuthorized: isTabAuthorized(tab.id)
+            }
           },
           { frameId: 0 }
         ).catch(() => {
@@ -190,7 +193,8 @@ async function loadInitialState() {
     "lastControlledTabId",
     "protectedDomains",
     "guardSensitiveActions",
-    "allowedTabsOnly"
+    "allowedTabsOnly",
+    "authorizedTabIds"
   ]);
   if (typeof stored.wsUrl === "string" && stored.wsUrl.trim()) {
     runtimeState.wsUrl = stored.wsUrl.trim();
@@ -224,6 +228,18 @@ async function loadInitialState() {
   }
   if (typeof stored.allowedTabsOnly === "boolean") {
     runtimeState.allowedTabsOnly = stored.allowedTabsOnly;
+  }
+  if (Array.isArray(stored.authorizedTabIds)) {
+    try {
+      const openTabs = await chrome.tabs.query({});
+      const openIdSet = new Set(openTabs.map((t) => t.id).filter((id) => typeof id === "number"));
+      for (const id of stored.authorizedTabIds) {
+        if (typeof id === "number" && openIdSet.has(id)) {
+          authorizedTabIds.add(id);
+        }
+      }
+    } catch {
+    }
   }
   await syncExtensionBadge();
 }
@@ -1203,6 +1219,7 @@ async function captureTabScreenshot(tab, params, frameOffset, sendToTab, getHudS
   }
   const hasClip = Boolean(params.uid || params.selector || params.clip);
   const isFullPage = Boolean(params.fullPage) && !hasClip;
+  const shouldAnnotate = Boolean(params.annotate) && !hasClip && !isFullPage;
   const format = params.format || (hasClip ? "png" : "jpeg");
   const quality = params.quality ?? 85;
   const scale = params.scale ?? (hasClip ? 2 : 1);
@@ -1232,14 +1249,28 @@ async function captureTabScreenshot(tab, params, frameOffset, sendToTab, getHudS
       y: Math.max(0, (rectRes.y || 0) + (frameOffset?.y || 0))
     };
   }
-  const shouldHideOverlay = params.hideOverlay ?? (hasClip || isFullPage);
+  let annotatedCount = 0;
+  if (shouldAnnotate) {
+    const annRes = await sendToTab(
+      tab.id,
+      {
+        type: "dom_action",
+        action: "set_annotation_badges",
+        params: { enabled: true }
+      },
+      true,
+      0
+    ).catch(() => null);
+    annotatedCount = annRes?.count || 0;
+  }
+  const shouldHideOverlay = params.hideOverlay ?? (hasClip || isFullPage || shouldAnnotate);
   if (shouldHideOverlay) {
     await sendToTab(
       tab.id,
       {
         type: "dom_action",
         action: "set_overlay_hidden",
-        params: { hidden: true }
+        params: { hidden: true, keepAnnotations: shouldAnnotate }
       },
       true,
       0
@@ -1269,7 +1300,7 @@ async function captureTabScreenshot(tab, params, frameOffset, sendToTab, getHudS
           {
             type: "dom_action",
             action: "set_overlay_hidden",
-            params: { hidden: false }
+            params: { hidden: false, keepAnnotations: false }
           },
           false,
           0
@@ -1284,13 +1315,26 @@ async function captureTabScreenshot(tab, params, frameOffset, sendToTab, getHudS
     const captureOpts = captureFormat === "jpeg" ? { format: "jpeg", quality } : { format: "png" };
     rawDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, captureOpts);
   } finally {
+    if (shouldAnnotate) {
+      sendToTab(
+        tab.id,
+        {
+          type: "dom_action",
+          action: "set_annotation_badges",
+          params: { enabled: false }
+        },
+        false,
+        0
+      ).catch(() => {
+      });
+    }
     if (shouldHideOverlay) {
       sendToTab(
         tab.id,
         {
           type: "dom_action",
           action: "set_overlay_hidden",
-          params: { hidden: false }
+          params: { hidden: false, keepAnnotations: shouldAnnotate }
         },
         false,
         0
@@ -1327,6 +1371,8 @@ async function captureTabScreenshot(tab, params, frameOffset, sendToTab, getHudS
     title: tab.title,
     url: tab.url,
     cropped: false,
+    annotated: shouldAnnotate && annotatedCount > 0,
+    annotatedCount,
     mimeType: format === "png" ? "image/png" : "image/jpeg",
     base64
   };
@@ -1538,14 +1584,18 @@ async function resolveTab(tabId) {
   runtimeState.lastControlledTabId = fallback.id;
   return fallback;
 }
-function waitForTabLoad(tabId, timeoutMs = 15e3) {
+function waitForTabLoad(tabId, timeoutMs = 15e3, waitUntil = "load") {
   return new Promise((resolve) => {
     let finished = false;
+    const fastDomMode = waitUntil === "domcontentloaded";
     const done = async () => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(onUpdated);
+      if (chrome.webNavigation?.onDOMContentLoaded) {
+        chrome.webNavigation.onDOMContentLoaded.removeListener(onDomLoaded);
+      }
       try {
         const tab = await chrome.tabs.get(tabId);
         resolve(tab);
@@ -1558,8 +1608,16 @@ function waitForTabLoad(tabId, timeoutMs = 15e3) {
         setTimeout(done, 35);
       }
     };
+    const onDomLoaded = (details) => {
+      if (fastDomMode && details?.tabId === tabId && details?.frameId === 0) {
+        setTimeout(done, 40);
+      }
+    };
     const timer = setTimeout(done, timeoutMs);
     chrome.tabs.onUpdated.addListener(onUpdated);
+    if (fastDomMode && chrome.webNavigation?.onDOMContentLoaded) {
+      chrome.webNavigation.onDOMContentLoaded.addListener(onDomLoaded);
+    }
     chrome.tabs.get(tabId).then((tab) => {
       if (tab?.status === "complete" && tab?.url && tab.url !== "about:blank") {
         setTimeout(done, 35);
@@ -1974,7 +2032,7 @@ async function handleAction(action, params) {
         await assignTabToBridgeGroup(created.id);
       }
       runtimeState.lastControlledTabId = created.id;
-      const loaded = await waitForTabLoad(created.id);
+      const loaded = await waitForTabLoad(created.id, 15e3, params.waitUntil || "load");
       pushActionLog("done", `\u5DF2\u6253\u5F00: ${loaded.title || loaded.url || params.url}`);
       schedulePersistAndBroadcast();
       return {
@@ -1989,7 +2047,7 @@ async function handleAction(action, params) {
       pushActionLog("working", `\u6B63\u5728\u8DF3\u8F6C: ${params.url}`);
       schedulePersistAndBroadcast(0);
       await chrome.tabs.update(tab.id, { url: params.url });
-      const loaded = await waitForTabLoad(tab.id);
+      const loaded = await waitForTabLoad(tab.id, 15e3, params.waitUntil || "load");
       pushActionLog("done", `\u5DF2\u52A0\u8F7D: ${loaded.title || loaded.url || params.url}`);
       schedulePersistAndBroadcast();
       return {
@@ -2004,7 +2062,7 @@ async function handleAction(action, params) {
       pushActionLog("working", `\u6B63\u5728\u5237\u65B0\u9875\u9762: ${tab.title || tab.url}`);
       schedulePersistAndBroadcast(0);
       await chrome.tabs.reload(tab.id, { bypassCache: Boolean(params.bypassCache) });
-      const loaded = await waitForTabLoad(tab.id);
+      const loaded = await waitForTabLoad(tab.id, 15e3, params.waitUntil || "load");
       pushActionLog("done", `\u5DF2\u5237\u65B0: ${loaded.title || loaded.url}`);
       schedulePersistAndBroadcast();
       return {
@@ -2358,9 +2416,36 @@ initDebuggerLifecycleListeners();
 initTabTrackingListeners();
 var MESSAGE_HANDLERS = {
   /** 获取当前 HUD 与连接状态快照 */
-  hud_get_state(_msg, sendResponse) {
-    sendResponse(getHudSnapshot());
+  hud_get_state(_msg, sendResponse, sender) {
+    const snap = getHudSnapshot();
+    if (typeof sender?.tab?.id === "number") {
+      snap.currentTabAuthorized = isTabAuthorized(sender.tab.id);
+    }
+    sendResponse(snap);
     return false;
+  },
+  /** 在页内 HUD 一键授权或撤销当前标签页 */
+  hud_toggle_tab_auth(_msg, sendResponse, sender) {
+    const tabId = sender?.tab?.id;
+    if (typeof tabId !== "number") {
+      sendResponse(getHudSnapshot());
+      return false;
+    }
+    (async () => {
+      if (isTabAuthorized(tabId) && runtimeState.allowedTabsOnly) {
+        revokeTabAuthorization(tabId);
+        pushActionLog("idle", `\u5DF2\u64A4\u9500\u6807\u7B7E\u9875 #${tabId} \u6388\u6743`);
+      } else {
+        authorizeTab(tabId);
+        if (runtimeState.allowedTabsOnly) {
+          await assignTabToBridgeGroup(tabId);
+        }
+        pushActionLog("idle", `\u5DF2\u6388\u6743 AI \u64CD\u63A7\u6807\u7B7E\u9875 #${tabId}`);
+      }
+      await persistAndBroadcastState();
+      sendResponse({ ...getHudSnapshot(), currentTabAuthorized: isTabAuthorized(tabId) });
+    })();
+    return true;
   },
   /** 切换人工暂停 / 恢复接管状态（恢复时自动放行当前标签页域名） */
   hud_toggle_pause(_msg, sendResponse) {
@@ -2520,10 +2605,10 @@ var MESSAGE_HANDLERS = {
     return true;
   }
 };
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
   const handler = MESSAGE_HANDLERS[msg.type];
-  return handler ? handler(msg, sendResponse) : false;
+  return handler ? handler(msg, sendResponse, sender) : false;
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "keepalive") {

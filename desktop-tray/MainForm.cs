@@ -37,7 +37,6 @@ namespace ChromeAgentBridgeTray
         private Button _hideTrayBtn;
         private Button _exitAppBtn;
         private Label _hintLabel;
-        private Timer _pollTimer;
         private int _refreshingFlag;
 
         /// <summary>
@@ -62,12 +61,6 @@ namespace ChromeAgentBridgeTray
             InitializeLayout();
             ApplyTheme();
             CreateHandle();
-            RefreshStatus();
-
-            _pollTimer = new Timer();
-            _pollTimer.Interval = 2200;
-            _pollTimer.Tick += (s, e) => RefreshStatus();
-            _pollTimer.Start();
         }
 
         /// <summary>
@@ -491,7 +484,7 @@ namespace ChromeAgentBridgeTray
                 {
                     if (IsHandleCreated)
                     {
-                        BeginInvoke(new Action<BridgeHealthStatus>(ApplyStatusToUi), status);
+                        BeginInvoke(new Action<BridgeHealthStatus>(delegate(BridgeHealthStatus s) { ApplyStatusToUi(s, true); }), status);
                     }
                 }
                 catch
@@ -502,10 +495,21 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
+        /// 供托盘调度器直接同步最新查询结果，避免窗口可见时重复请求 `/status`
+        /// </summary>
+        /// <param name="status">实时健康状态快照</param>
+        public void ApplyStatusFromHost(BridgeHealthStatus status)
+        {
+            if (status == null || IsDisposed) return;
+            ApplyStatusToUi(status, false);
+        }
+
+        /// <summary>
         /// 将查询得到的服务状态安全应用到 WinForms 控件
         /// </summary>
         /// <param name="status">实时健康状态快照</param>
-        private void ApplyStatusToUi(BridgeHealthStatus status)
+        /// <param name="notifyTray">是否回推通知托盘图标刷新</param>
+        private void ApplyStatusToUi(BridgeHealthStatus status, bool notifyTray = true)
         {
             if (IsDisposed) return;
             if (!status.Reachable)
@@ -547,7 +551,10 @@ namespace ChromeAgentBridgeTray
             _toggleDaemonBtn.Text = _manager.IsManagedDaemonRunning ? "停止守护" : "启动守护";
             bool autoOn = ShortcutHelper.IsAutoStartEnabled();
             _autoStartBtn.Text = autoOn ? "开机自启：开" : "开机自启：关";
-            _onStateChanged();
+            if (notifyTray && _onStateChanged != null)
+            {
+                _onStateChanged();
+            }
         }
 
         /// <summary>
@@ -560,11 +567,6 @@ namespace ChromeAgentBridgeTray
                 e.Cancel = true;
                 Hide();
                 return;
-            }
-            if (_pollTimer != null)
-            {
-                _pollTimer.Stop();
-                _pollTimer.Dispose();
             }
             base.OnFormClosing(e);
         }
