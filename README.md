@@ -2,16 +2,91 @@
 
 通过 **本地 WebSocket MCP 后端 (`mcp-server/`)**、**Chrome Manifest V3 扩展 (`extension/`)** 与 **轻量级 Windows 托盘程序 (`desktop-tray/` → `dist/ChromeAgentBridge.exe`)** 直连你的日常桌面 Chrome：
 
-- **无需开启 `chrome://inspect/#remote-debugging`**，直接复用日常 Chrome 的全部登录态和 Cookie，不抢占宿主桌面鼠标键盘焦点。
-- **页面内简洁可视化**：虚拟光标、实线元素定位框、可自定义主题与强调色的停靠状态栏（HUD），支持一键暂停接管 / 恢复。
-- **Windows 搜索与托盘守护**：构建生成的 `dist/ChromeAgentBridge.exe` 自动注册到 Windows 开始菜单（可在 Windows 搜索直接搜到 `ChromeAgentBridge`），支持后台守护、关闭隐藏到托盘及完全退出。
+- **零侵入直连日常浏览器**：无需开启 `chrome://inspect/#remote-debugging`，直接复用日常 Chrome 的全部登录态与 Cookie，不抢占宿主桌面鼠标键盘焦点。
+- **Hub / Peer 多会话中继与来源校验**：多路 MCP 会话自动通过 `127.0.0.1:18923` 复用同一扩展通道；Hub 退出后 Peer 自动竞选接管，且对 WebSocket 与 HTTP `/control` 实施 `Origin` 校验，防止恶意网页劫持。
+- **跨 iframe 与 Shadow DOM 穿透**：自动并发采集顶层与多层嵌套 iframe（`f<frameId>_e1`）及开放 Shadow DOM（支持 `host >>> inner` 语法）内的交互元素与滚动容器。
+- **页面内简洁可视化与安全护栏**：提供虚拟光标、实线定位框、可自定义主题与强调色的停靠状态栏（HUD），支持受保护域名、高风险操作自动暂停确认与一键人工接管。
+- **Windows 搜索与托盘守护**：构建生成的 `dist/ChromeAgentBridge.exe` 自动注册到 Windows 开始菜单（可在 Windows 搜索直接搜到 `ChromeAgentBridge`），支持后台守护、异步状态刷新、开机静默自启、关闭隐藏到托盘及完全退出。
 
 ## 目录结构
 
-- `mcp-server/`：后端 MCP 服务与 WebSocket Hub/Peer 中继（源码 `src/`，编译产物 `dist/index.js`）
-- `extension/`：前端 Chrome 扩展（存储层 `src/storage/`、后台 `src/background/`、页面脚本 `src/content/`、弹窗 `src/popup/` + `popup.html`/`popup.css`，编译产物 `dist/`）
-- `desktop-tray/`：原生轻量 Windows 托盘程序 C# 源码（编译产物 `dist/ChromeAgentBridge.exe`）
-- `scripts/build.mjs`：一键编译前后端并打包 `.exe` 与注册开始菜单快捷方式
+```text
+ChromeAgentBridge/
+├─ mcp-server/              # 本地 MCP 服务与 WebSocket Hub/Peer 中继
+│  ├─ index.js              # 入口转发
+│  └─ src/
+│     ├─ index.js           # MCP Stdio / --daemon 纯守护引导
+│     ├─ config/constants.js
+│     ├─ bridge/ws-hub.js   # Hub/Peer 状态机、Origin 校验与本地 HTTP 接口
+│     └─ tools/             # 模块化 MCP 工具集（共 29 个工具）
+│        ├─ registry.js
+│        ├─ status-tools.js # 状态、调试器、HUD、弹窗与扩展重载
+│        ├─ tab-tools.js    # 标签页生命周期与历史导航
+│        ├─ inspect-tools.js# 快照、文本读取与局部/整页截图
+│        ├─ action-tools.js # 点击、悬停、拖拽、填表、上传、等待与批处理
+│        └─ debug-tools.js  # Console 日志、Network 请求观测与 JS 求值
+├─ extension/               # Chrome Manifest V3 扩展
+│  ├─ manifest.json
+│  ├─ popup.html / popup.css
+│  └─ src/
+│     ├─ storage/state-store.js
+│     ├─ background/        # Service Worker、WS 保活、CDP 输入与跨帧路由
+│     ├─ content/           # HUD 浮层、Shadow DOM 快照与 DOM 动作执行器
+│     └─ popup/             # 扩展弹窗控制界面
+├─ desktop-tray/            # 原生轻量 Windows 托盘程序 C# 源码（编译产物 dist/ChromeAgentBridge.exe）
+└─ scripts/build.mjs        # 一键并行编译 JS、打包 .exe、注册快捷方式并触发扩展重载
+```
+
+## MCP 工具列表（共 29 个）
+
+### 状态与控制（`status-tools.js`）
+| 工具名 | 说明 |
+| --- | --- |
+| `chrome_status` | 查询扩展连接状态、暂停状态、HUD 配置与调试器挂载情况 |
+| `chrome_set_status` | 更新页内 HUD 状态与提示文案，可选高亮目标元素 |
+| `chrome_dialog` | 查询或处理原生 JS 弹窗（`alert` / `confirm` / `prompt` / `beforeunload`） |
+| `chrome_detach_debugger` | 手动分离指定标签页的 `chrome.debugger`（消除调试横幅） |
+| `chrome_reload_extension` | 触发扩展热重载（`chrome.runtime.reload`）并自动刷新活跃标签页 |
+
+### 标签页与导航（`tab-tools.js`）
+| 工具名 | 说明 |
+| --- | --- |
+| `chrome_list_tabs` | 列出桌面 Chrome 所有已打开标签页 |
+| `chrome_open_tab` | 打开新标签页并等待初次加载完成 |
+| `chrome_navigate` | 导航指定或当前活跃标签页到目标 URL 并等待加载 |
+| `chrome_reload_tab` | 刷新标签页（支持 `bypassCache` 强制跳过缓存） |
+| `chrome_history` | 历史记录后退（`back`）或前进（`forward`） |
+| `chrome_select_tab` | 激活并聚焦指定 `tabId` 标签页 |
+| `chrome_close_tab` | 关闭指定 `tabId` 标签页 |
+
+### 页面感知与截图（`inspect-tools.js`）
+| 工具名 | 说明 |
+| --- | --- |
+| `chrome_snapshot` | 采集交互元素（含跨 iframe 与开放 Shadow DOM）及滚动容器 `uid`，支持 `viewportOnly` 仅采视口内元素 |
+| `chrome_get_text` | 读取整页或指定 CSS 选择器（支持 `>>>` 穿透 Shadow DOM）的可见文本 |
+| `chrome_screenshot` | 截取可见视口、局部元素裁剪放大，或 `fullPage: true` 整页长截图 |
+
+### 交互与批处理（`action-tools.js`）
+| 工具名 | 说明 |
+| --- | --- |
+| `chrome_click` | 单击/多击元素或视口坐标，支持修饰键、右键/中键与 `trusted: true` CDP 硬件输入 |
+| `chrome_double_click` | 双击元素或视口坐标 |
+| `chrome_hover` | 移动虚拟光标至元素或坐标并派发悬停事件（支持 `trusted: true`） |
+| `chrome_drag` | 平滑插值拖拽（支持 HTML5 `DragEvent` 与 `trusted: true`） |
+| `chrome_fill` | 向输入框 / `textarea` / `contenteditable` 输入文本（兼容 React/Vue 受控组件） |
+| `chrome_set_input_files` | 通过 CDP `DOM.setFileInputFiles` 直接为 `<input type="file">` 挂载本地文件（不弹系统选框） |
+| `chrome_select_option` | 按 `value` 或可见文本选择 `<select>` 下拉选项 |
+| `chrome_press_key` | 派发键盘按键与组合键（`ctrl` / `shift` / `alt` / `meta`，支持 `trusted: true`） |
+| `chrome_scroll` | 滚动页面、滚动目标元素进视口，或滚动指定局部容器（`containerUid`） |
+| `chrome_wait` | 等待文本/选择器出现或消失（`hidden: true`）、URL 包含子串（`urlIncludes`）或固定延迟 |
+| `chrome_batch` | 单次往返顺序执行多步浏览器动作（同标签同 frame 连续 DOM 操作自动合并执行） |
+
+### 观测与求值（`debug-tools.js`）
+| 工具名 | 说明 |
+| --- | --- |
+| `chrome_console` | 启用/读取/清空/关闭页面 Console 与未捕获异常缓冲区（支持按级别过滤） |
+| `chrome_network` | 启用/读取/清空/关闭页面 HTTP/XHR/Fetch 请求观测（支持 `urlIncludes` 与 `failedOnly`） |
+| `chrome_evaluate` | 在页面 `MAIN` 世界执行 JS 表达式（默认通过 `chrome.scripting` 不弹调试横幅，可选 `trusted: true`） |
 
 ## 构建与使用
 
@@ -19,7 +94,12 @@
    ```bash
    npm run build
    ```
+   > 若本地仅修改 JS 或仅修改 C# 托盘代码，可分别执行 `npm run build:js` 或 `npm run build:exe`。
+
 2. **加载 Chrome 扩展**：
    - Chrome 打开 `chrome://extensions/` → 开启 **开发者模式** → **加载已解压的扩展程序**，选择 `extension/` 目录。
+   - 后续修改代码后运行 `npm run build`，脚本会自动通知在线扩展热重载并刷新当前受控标签页。
+
 3. **启动托盘或连接 MCP**：
    - 可直接在 Windows 搜索输入 `ChromeAgentBridge` 打开托盘程序守护本地服务，或由 Antigravity / IDE 通过 `node mcp-server/index.js` 自动启动。
+   - 托盘配置保存在 `%LOCALAPPDATA%\ChromeAgentBridge\config.json`，支持自定义 `Port`、`Theme`、`AutoStartDaemon` 与可选的 `NodePath`（留空则自动探测 `PATH` / `NVM_SYMLINK` / 常见安装目录）。
