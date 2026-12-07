@@ -44,6 +44,7 @@ var BridgeHubManager = class {
     this.lastNetworkError = null;
     this.readyWaiters = [];
     this.pendingRequests = /* @__PURE__ */ new Map();
+    this.wsWatchdogTimer = null;
   }
   /**
    * 获取当前本机服务的基础 WebSocket 地址
@@ -108,6 +109,7 @@ var BridgeHubManager = class {
       this.wss = wss;
       this.mode = "hub";
       this.lastNetworkError = null;
+      this.startWsWatchdog();
       console.error(`[chrome-agent-bridge] Hub \u670D\u52A1\u5DF2\u542F\u52A8: ${this.getWsUrl()}`);
     });
     httpServer.once("error", (err) => {
@@ -127,9 +129,45 @@ var BridgeHubManager = class {
     httpServer.listen(this.config.port, this.config.host);
   }
   /**
+   * 启动 WebSocket 死链检测定时器，定期发送协议层 ping 以清理睡眠唤醒后的半开连接
+   */
+  startWsWatchdog() {
+    this.stopWsWatchdog();
+    this.wsWatchdogTimer = setInterval(() => {
+      if (!this.wss) return;
+      for (const client of this.wss.clients) {
+        if (client.isAlive === false) {
+          try {
+            client.terminate();
+          } catch {
+          }
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          client.ping();
+        } catch {
+        }
+      }
+    }, 25e3);
+    if (typeof this.wsWatchdogTimer.unref === "function") {
+      this.wsWatchdogTimer.unref();
+    }
+  }
+  /**
+   * 停止 WebSocket 死链检测定时器
+   */
+  stopWsWatchdog() {
+    if (this.wsWatchdogTimer) {
+      clearInterval(this.wsWatchdogTimer);
+      this.wsWatchdogTimer = null;
+    }
+  }
+  /**
    * 释放旧的 HTTP / WebSocket Server 实例
    */
   cleanupHubServers() {
+    this.stopWsWatchdog();
     if (this.wss) {
       try {
         this.wss.close();
@@ -330,6 +368,10 @@ var BridgeHubManager = class {
       }
     }
     this.activeExtension = ws;
+    ws.isAlive = true;
+    ws.on("pong", () => {
+      ws.isAlive = true;
+    });
     this.clientConnectedAt = (/* @__PURE__ */ new Date()).toISOString();
     this.lastHeartbeatAt = this.clientConnectedAt;
     console.error(`[chrome-agent-bridge] Chrome \u6269\u5C55\u5DF2\u8FDE\u63A5: ${this.clientConnectedAt}`);
@@ -397,6 +439,10 @@ var BridgeHubManager = class {
    */
   handlePeerConnection(peerWs) {
     this.peerClients.add(peerWs);
+    peerWs.isAlive = true;
+    peerWs.on("pong", () => {
+      peerWs.isAlive = true;
+    });
     console.error(`[chrome-agent-bridge] MCP Peer \u5DF2\u8FDE\u5165\uFF08\u5F53\u524D\u603B\u6570: ${this.peerClients.size}\uFF09`);
     peerWs.on("message", (raw) => {
       let msg;
@@ -1046,19 +1092,39 @@ function registerActionTools(server, hub) {
   );
   server.tool(
     "chrome_select_option",
-    "Select an option in a <select> dropdown by value or visible label text.",
+    "Select one or multiple options in a <select> dropdown by value/text (or values/texts arrays for <select multiple>).",
     {
       uid: z4.string().optional().describe("Select element uid from chrome_snapshot"),
       selector: z4.string().optional().describe("CSS selector fallback"),
       frameId: z4.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
-      value: z4.string().optional().describe("Option value attribute"),
-      text: z4.string().optional().describe("Option visible text"),
+      value: z4.string().optional().describe("Single option value attribute"),
+      text: z4.string().optional().describe("Single option visible text"),
+      values: z4.array(z4.string()).optional().describe("Multiple option values (for <select multiple>)"),
+      texts: z4.array(z4.string()).optional().describe("Multiple option visible texts (for <select multiple>)"),
       tabId: z4.number().int().optional().describe("Optional Chrome tab ID")
     },
-    ({ uid, selector, frameId, value, text, tabId }) => withToolErrorHandling(async () => {
+    ({ uid, selector, frameId, value, text, values, texts, tabId }) => withToolErrorHandling(async () => {
       if (!uid && !selector) throw new Error("Provide either uid or selector.");
-      if (value === void 0 && text === void 0) throw new Error("Provide value or text.");
-      return hub.callExtension("select_option", { uid, selector, frameId, value, text, tabId });
+      if (value === void 0 && text === void 0 && (!Array.isArray(values) || values.length === 0) && (!Array.isArray(texts) || texts.length === 0)) {
+        throw new Error("Provide value, text, values, or texts.");
+      }
+      return hub.callExtension("select_option", { uid, selector, frameId, value, text, values, texts, tabId });
+    })
+  );
+  server.tool(
+    "chrome_check",
+    "Idempotently set a checkbox, switch, or radio control to checked or unchecked (clicks only when current state differs).",
+    {
+      checked: z4.boolean().describe("Desired checked state (true = checked, false = unchecked)"),
+      uid: z4.string().optional().describe("Control uid from chrome_snapshot"),
+      selector: z4.string().optional().describe("CSS selector fallback"),
+      frameId: z4.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
+      tabId: z4.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z4.string().optional().describe("Optional short description shown in the on-page HUD")
+    },
+    ({ checked, uid, selector, frameId, tabId, label }) => withToolErrorHandling(async () => {
+      if (!uid && !selector) throw new Error("Provide either uid or selector.");
+      return hub.callExtension("check", { checked, uid, selector, frameId, tabId, label });
     })
   );
   server.tool(
@@ -1143,6 +1209,7 @@ function registerActionTools(server, hub) {
             "set_input_files",
             "dialog",
             "select_option",
+            "check",
             "press_key",
             "scroll",
             "wait",

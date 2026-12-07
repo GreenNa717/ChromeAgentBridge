@@ -124,14 +124,19 @@ function createChildFrameHudStub() {
 
   chrome.runtime.onMessage.addListener(onMessage);
 
+    /** 释放扩展注入内容脚本与 HUD 监听器资源 */
   window.__AGY_CHROME_BRIDGE_CLEANUP__ = () => {
     try {
       chrome.runtime.onMessage.removeListener(onMessage);
     } catch {
       // ignore
     }
-    hud.host?.remove();
-    hud.pageOffsetStyle?.remove();
+    if (typeof hud.destroy === "function") {
+      hud.destroy();
+    } else {
+      hud.host?.remove();
+      hud.pageOffsetStyle?.remove();
+    }
     window.__AGY_CHROME_BRIDGE_LOADED__ = false;
   };
 })();

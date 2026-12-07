@@ -50,6 +50,8 @@ export class BridgeHubManager {
     this.readyWaiters = [];
     /** 待返回结果的挂起请求表（requestId -> { resolve, reject, timer }） */
     this.pendingRequests = new Map();
+    /** WebSocket 死链检测心跳定时器 */
+    this.wsWatchdogTimer = null;
   }
 
   /**
@@ -123,6 +125,7 @@ export class BridgeHubManager {
       this.wss = wss;
       this.mode = "hub";
       this.lastNetworkError = null;
+      this.startWsWatchdog();
       console.error(`[chrome-agent-bridge] Hub 服务已启动: ${this.getWsUrl()}`);
     });
 
@@ -147,9 +150,49 @@ export class BridgeHubManager {
   }
 
   /**
+   * 启动 WebSocket 死链检测定时器，定期发送协议层 ping 以清理睡眠唤醒后的半开连接
+   */
+  startWsWatchdog() {
+    this.stopWsWatchdog();
+    this.wsWatchdogTimer = setInterval(() => {
+      if (!this.wss) return;
+      for (const client of this.wss.clients) {
+        if (client.isAlive === false) {
+          try {
+            client.terminate();
+          } catch {
+            // 忽略异常
+          }
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          client.ping();
+        } catch {
+          // 忽略异常
+        }
+      }
+    }, 25000);
+    if (typeof this.wsWatchdogTimer.unref === "function") {
+      this.wsWatchdogTimer.unref();
+    }
+  }
+
+  /**
+   * 停止 WebSocket 死链检测定时器
+   */
+  stopWsWatchdog() {
+    if (this.wsWatchdogTimer) {
+      clearInterval(this.wsWatchdogTimer);
+      this.wsWatchdogTimer = null;
+    }
+  }
+
+  /**
    * 释放旧的 HTTP / WebSocket Server 实例
    */
   cleanupHubServers() {
+    this.stopWsWatchdog();
     if (this.wss) {
       try {
         this.wss.close();
@@ -372,6 +415,10 @@ export class BridgeHubManager {
     }
 
     this.activeExtension = ws;
+    ws.isAlive = true;
+    ws.on("pong", () => {
+      ws.isAlive = true;
+    });
     this.clientConnectedAt = new Date().toISOString();
     this.lastHeartbeatAt = this.clientConnectedAt;
     console.error(`[chrome-agent-bridge] Chrome 扩展已连接: ${this.clientConnectedAt}`);
@@ -448,6 +495,10 @@ export class BridgeHubManager {
    */
   handlePeerConnection(peerWs) {
     this.peerClients.add(peerWs);
+    peerWs.isAlive = true;
+    peerWs.on("pong", () => {
+      peerWs.isAlive = true;
+    });
     console.error(`[chrome-agent-bridge] MCP Peer 已连入（当前总数: ${this.peerClients.size}）`);
 
     peerWs.on("message", (raw) => {

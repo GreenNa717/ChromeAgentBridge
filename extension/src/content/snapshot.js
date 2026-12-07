@@ -20,6 +20,10 @@ const STANDARD_INTERACTIVE_SELECTOR = [
   "[role='combobox']",
   "[role='tab']",
   "[role='menuitem']",
+  "[role='checkbox']",
+  "[role='radio']",
+  "[role='switch']",
+  "[role='option']",
   "[role='slider']",
   "[draggable='true']",
   "[contenteditable='true']",
@@ -332,6 +336,19 @@ export class SnapshotCollector {
     if ("value" in el && typeof el.value === "string" && el.value) {
       item.value = el.type === "password" ? "***" : el.value.slice(0, 60);
     }
+    if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
+      item.checked = Boolean(el.checked);
+    } else if (el.hasAttribute("aria-checked")) {
+      item.checked = el.getAttribute("aria-checked") === "true";
+    }
+    if (el.hasAttribute("aria-expanded")) {
+      item.expanded = el.getAttribute("aria-expanded") === "true";
+    }
+    if (el.hasAttribute("aria-selected")) {
+      item.selected = el.getAttribute("aria-selected") === "true";
+    }
+    if (el.multiple) item.multiple = true;
+    if (el.readOnly) item.readOnly = true;
     if (el.disabled) item.disabled = true;
     item.rect = {
       x: Math.round(rect.left),

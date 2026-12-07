@@ -47,6 +47,7 @@ const DOM_ACTIONS = new Set([
   "drag",
   "fill",
   "select_option",
+  "check",
   "press_key",
   "scroll",
   "wait",
@@ -70,6 +71,7 @@ const MUTATING_ACTIONS = new Set([
   "set_input_files",
   "dialog",
   "select_option",
+  "check",
   "press_key",
   "scroll",
   "wait",
@@ -554,7 +556,9 @@ function summarizeDomAction(action, params) {
     case "dialog":
       return `正在处理弹窗: ${params.action || "status"}`;
     case "select_option":
-      return `正在选择下拉项: ${params.text || params.value}`;
+      return `正在选择下拉项: ${params.text || params.value || (params.texts || params.values || []).join(", ")}`;
+    case "check":
+      return `${params.checked ? "正在勾选" : "正在取消勾选"}: ${targetDesc}`;
     case "press_key":
       return `正在按键: ${params.modifiers?.length ? `${params.modifiers.join("+")}+` : ""}${params.key}`;
     case "scroll":
@@ -604,6 +608,8 @@ function recordDomCompletionLog(action, params, result) {
     pushActionLog("done", `已处理原生弹窗: ${params.action || "status"}`);
   } else if (action === "select_option") {
     pushActionLog("done", `已选择: ${result?.label || params.text || params.value}`);
+  } else if (action === "check") {
+    pushActionLog("done", `${result?.checked ? "已勾选" : "已取消勾选"}: ${result?.label || targetDesc}`);
   } else if (action === "snapshot") {
     pushActionLog("idle", `已扫描页面 (${result?.elements?.length ?? 0} 个元素)`);
   }
@@ -1023,6 +1029,7 @@ export async function handleAction(action, params) {
     case "drag":
     case "fill":
     case "select_option":
+    case "check":
     case "press_key":
     case "scroll":
     case "wait":

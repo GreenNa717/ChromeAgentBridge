@@ -33,6 +33,13 @@ export class HudOverlayController {
     this.currentDock = "bottom";
     /** 本地缓存的最新 HUD 状态 */
     this.lastHudState = null;
+    /** 上一次注入到页面的偏移 CSS 规则，避免重复触发样式重算 */
+    this.lastOffsetCss = null;
+    /** 上一次渲染的操作日志指纹，避免未变化时重建 DOM */
+    this.lastLogsSignature = null;
+    /** 绑定的存储变更与可见性回调引用（供销毁清理使用） */
+    this.onStorageChanged = null;
+    this.onVisibilityChange = null;
 
     this.host = document.createElement("div");
     this.host.id = "agy-chrome-bridge-host";
@@ -120,6 +127,49 @@ export class HudOverlayController {
   }
 
   /**
+   * 安全发送扩展内部消息（检查上下文有效性并忽略 lastError）
+   * @param {Record<string, any>} message 消息体
+   * @param {(response: any) => void} [onSuccess] 成功回调
+   */
+  safeSendMessage(message, onSuccess) {
+    try {
+      if (!chrome.runtime?.id) return;
+      chrome.runtime.sendMessage(message, (res) => {
+        if (chrome.runtime.lastError) return;
+        if (typeof onSuccess === "function" && res !== undefined) {
+          onSuccess(res);
+        }
+      });
+    } catch {
+      // 忽略扩展上下文失效后的孤儿点击异常
+    }
+  }
+
+  /**
+   * 销毁当前 HUD 控制器并移除所有全局事件监听器与定时器
+   */
+  destroy() {
+    if (this.highlightTimer) {
+      clearTimeout(this.highlightTimer);
+      this.highlightTimer = null;
+    }
+    if (this.onStorageChanged) {
+      try {
+        chrome.storage.onChanged.removeListener(this.onStorageChanged);
+      } catch {
+        // 忽略失效上下文
+      }
+      this.onStorageChanged = null;
+    }
+    if (this.onVisibilityChange) {
+      document.removeEventListener("visibilitychange", this.onVisibilityChange);
+      this.onVisibilityChange = null;
+    }
+    this.host?.remove();
+    this.pageOffsetStyle?.remove();
+  }
+
+  /**
    * 绑定 HUD 按钮交互与存储增量同步事件
    */
   bindUiEvents() {
@@ -128,44 +178,41 @@ export class HudOverlayController {
       const nextDock = order[(order.indexOf(this.currentDock) + 1) % order.length];
       this.logsDrawerOpen = false;
       this.logPanelEl.classList.remove("open");
-      chrome.runtime.sendMessage({ type: "hud_set_dock", dock: nextDock }, (s) =>
-        this.renderState(s)
-      );
+      this.safeSendMessage({ type: "hud_set_dock", dock: nextDock }, (s) => this.renderState(s));
     });
 
     this.logsBtnEl.addEventListener("click", () => {
       this.logsDrawerOpen = !this.logsDrawerOpen;
       this.logPanelEl.classList.toggle("open", this.logsDrawerOpen);
+      if (this.logsDrawerOpen && this.lastHudState) {
+        this.renderLogsIfDirty(this.lastHudState.actionLog);
+      }
     });
 
     this.pauseBtnEl.addEventListener("click", () => {
-      chrome.runtime.sendMessage({ type: "hud_toggle_pause" }, (s) => this.renderState(s));
+      this.safeSendMessage({ type: "hud_toggle_pause" }, (s) => this.renderState(s));
     });
 
     this.hideBtnEl.addEventListener("click", () => {
       this.logsDrawerOpen = false;
       this.logPanelEl.classList.remove("open");
-      chrome.runtime.sendMessage({ type: "hud_set_visibility", visible: false }, (s) =>
+      this.safeSendMessage({ type: "hud_set_visibility", visible: false }, (s) =>
         this.renderState(s)
       );
     });
 
     this.clearBtnEl.addEventListener("click", () => {
-      chrome.runtime.sendMessage({ type: "hud_clear_logs" }, (s) => this.renderState(s));
+      this.safeSendMessage({ type: "hud_clear_logs" }, (s) => this.renderState(s));
     });
 
-    chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
-      if (!chrome.runtime.lastError && state) {
-        this.renderState(state);
-      }
+    this.safeSendMessage({ type: "hud_get_state" }, (state) => {
+      this.renderState(state);
     });
 
-    chrome.storage.onChanged.addListener((changes, area) => {
+    this.onStorageChanged = (changes, area) => {
       if (area !== "local") return;
       if (!this.lastHudState) {
-        chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
-          if (!chrome.runtime.lastError && state) this.renderState(state);
-        });
+        this.safeSendMessage({ type: "hud_get_state" }, (state) => this.renderState(state));
         return;
       }
       const keys = [
@@ -188,34 +235,36 @@ export class HudOverlayController {
         }
       }
       if (dirty) this.renderState(next);
-    });
+    };
+    chrome.storage.onChanged.addListener(this.onStorageChanged);
 
-    document.addEventListener("visibilitychange", () => {
+    this.onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
-          if (!chrome.runtime.lastError && state) this.renderState(state);
-        });
+        this.safeSendMessage({ type: "hud_get_state" }, (state) => this.renderState(state));
       }
-    });
+    };
+    document.addEventListener("visibilitychange", this.onVisibilityChange);
   }
 
   /**
-   * 为页面根元素注入内边距，避免停靠栏遮挡网页本身按钮
+   * 为页面根元素注入内边距，避免停靠栏遮挡网页本身按钮（带规则缓存避免重复重算）
    * @param {boolean} visible HUD 是否显示
    * @param {"bottom" | "top" | "right"} dock 停靠方向
    */
   applyPageOffset(visible, dock) {
-    if (!visible) {
-      this.pageOffsetStyle.textContent = "";
-      return;
+    let nextCss = "";
+    if (visible) {
+      if (dock === "top") {
+        nextCss = `html { padding-top: ${BAR_HEIGHT}px !important; box-sizing: border-box !important; }`;
+      } else if (dock === "right") {
+        nextCss = `html { padding-right: ${SIDEBAR_WIDTH}px !important; box-sizing: border-box !important; }`;
+      } else {
+        nextCss = `html { padding-bottom: ${BAR_HEIGHT}px !important; box-sizing: border-box !important; }`;
+      }
     }
-    if (dock === "top") {
-      this.pageOffsetStyle.textContent = `html { padding-top: ${BAR_HEIGHT}px !important; box-sizing: border-box !important; }`;
-    } else if (dock === "right") {
-      this.pageOffsetStyle.textContent = `html { padding-right: ${SIDEBAR_WIDTH}px !important; box-sizing: border-box !important; }`;
-    } else {
-      this.pageOffsetStyle.textContent = `html { padding-bottom: ${BAR_HEIGHT}px !important; box-sizing: border-box !important; }`;
-    }
+    if (nextCss === this.lastOffsetCss) return;
+    this.lastOffsetCss = nextCss;
+    this.pageOffsetStyle.textContent = nextCss;
   }
 
   /**
@@ -345,7 +394,24 @@ export class HudOverlayController {
     this.currentMsgEl.textContent = state.hudMessage || "待命中";
     this.currentMsgEl.title = state.hudMessage || "";
 
-    const logs = Array.isArray(state.actionLog) ? state.actionLog.slice(0, 12) : [];
+    if (this.logsDrawerOpen) {
+      this.renderLogsIfDirty(state.actionLog);
+    }
+  }
+
+  /**
+   * 仅当日志内容指纹发生变化时才重建时间线 DOM 列表
+   * @param {Array<{ ts?: string, text?: string }>} actionLog 日志数组
+   */
+  renderLogsIfDirty(actionLog) {
+    const logs = Array.isArray(actionLog) ? actionLog.slice(0, 12) : [];
+    const signature =
+      logs.length === 0
+        ? "empty"
+        : `${logs.length}:${logs[0]?.ts || ""}:${logs[0]?.text || ""}:${logs[logs.length - 1]?.ts || ""}`;
+    if (signature === this.lastLogsSignature) return;
+    this.lastLogsSignature = signature;
+
     this.logListEl.innerHTML = "";
     if (logs.length === 0) {
       const empty = document.createElement("div");
@@ -354,6 +420,7 @@ export class HudOverlayController {
       this.logListEl.appendChild(empty);
       return;
     }
+    const frag = document.createDocumentFragment();
     for (const item of logs) {
       const row = document.createElement("div");
       row.className = "agy-log-item";
@@ -365,8 +432,9 @@ export class HudOverlayController {
       textSpan.textContent = item.text || "";
       row.appendChild(tsSpan);
       row.appendChild(textSpan);
-      this.logListEl.appendChild(row);
+      frag.appendChild(row);
     }
+    this.logListEl.appendChild(frag);
   }
 
   /**

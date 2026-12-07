@@ -18,7 +18,7 @@ ChromeAgentBridge/
 │     ├─ index.js           # MCP Stdio / --daemon 纯守护引导
 │     ├─ config/constants.js
 │     ├─ bridge/ws-hub.js   # Hub/Peer 状态机、Origin 校验与本地 HTTP 接口
-│     └─ tools/             # 模块化 MCP 工具集（共 29 个工具）
+│     └─ tools/             # 模块化 MCP 工具集（共 30 个工具）
 │        ├─ registry.js
 │        ├─ status-tools.js # 状态、调试器、HUD、弹窗与扩展重载
 │        ├─ tab-tools.js    # 标签页生命周期与历史导航
@@ -37,7 +37,7 @@ ChromeAgentBridge/
 └─ scripts/build.mjs        # 一键并行编译 JS、打包 .exe、注册快捷方式并触发扩展重载
 ```
 
-## MCP 工具列表（共 29 个）
+## MCP 工具列表（共 30 个）
 
 ### 状态与控制（`status-tools.js`）
 | 工具名 | 说明 |
@@ -62,7 +62,7 @@ ChromeAgentBridge/
 ### 页面感知与截图（`inspect-tools.js`）
 | 工具名 | 说明 |
 | --- | --- |
-| `chrome_snapshot` | 采集交互元素（含跨 iframe 与开放 Shadow DOM）及滚动容器 `uid`，支持 `viewportOnly` 仅采视口内元素 |
+| `chrome_snapshot` | 采集交互元素（含跨 iframe、开放 Shadow DOM 及 `checked`/`expanded`/`selected` 状态）与滚动容器 `uid`，支持 `viewportOnly` |
 | `chrome_get_text` | 读取整页或指定 CSS 选择器（支持 `>>>` 穿透 Shadow DOM）的可见文本 |
 | `chrome_screenshot` | 截取可见视口、局部元素裁剪放大，或 `fullPage: true` 整页长截图 |
 
@@ -75,7 +75,8 @@ ChromeAgentBridge/
 | `chrome_drag` | 平滑插值拖拽（支持 HTML5 `DragEvent` 与 `trusted: true`） |
 | `chrome_fill` | 向输入框 / `textarea` / `contenteditable` 输入文本（兼容 React/Vue 受控组件） |
 | `chrome_set_input_files` | 通过 CDP `DOM.setFileInputFiles` 直接为 `<input type="file">` 挂载本地文件（不弹系统选框） |
-| `chrome_select_option` | 按 `value` 或可见文本选择 `<select>` 下拉选项 |
+| `chrome_select_option` | 按 `value`/`text`（或 `values`/`texts` 数组）选择 `<select>` 单选/多选下拉项 |
+| `chrome_check` | 幂等设置复选框、开关（`switch`）或单选框的勾选状态（仅在状态不一致时触发操作） |
 | `chrome_press_key` | 派发键盘按键与组合键（`ctrl` / `shift` / `alt` / `meta`，支持 `trusted: true`） |
 | `chrome_scroll` | 滚动页面、滚动目标元素进视口，或滚动指定局部容器（`containerUid`） |
 | `chrome_wait` | 等待文本/选择器出现或消失（`hidden: true`）、URL 包含子串（`urlIncludes`）或固定延迟 |

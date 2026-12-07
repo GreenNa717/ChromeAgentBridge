@@ -757,7 +757,8 @@ export class DomActionExecutor {
       if (typeof el.focus === "function") {
         el.focus({ preventScroll: true });
       }
-      const nextVal = params.clear === false ? `${el.value || ""}${params.text}` : params.text;
+      const existing = el.isContentEditable ? el.textContent || "" : el.value || "";
+      const nextVal = params.clear === false ? `${existing}${params.text}` : params.text;
       setNativeValue(el, nextVal);
 
       if (params.pressEnter) {
@@ -778,20 +779,94 @@ export class DomActionExecutor {
         throw new Error(`Target element is <${el.tagName.toLowerCase()}>, expected <select>.`);
       }
       const label = this.snapshot.getElementLabel(el);
-      await this.focusAndHighlight(el, `SELECT · ${params.text || params.value}`);
+      const targetList = Array.isArray(params.values)
+        ? params.values.map((v) => ({ type: "value", v: String(v) }))
+        : Array.isArray(params.texts)
+          ? params.texts.map((v) => ({ type: "text", v: String(v) }))
+          : params.value !== undefined
+            ? [{ type: "value", v: String(params.value) }]
+            : [{ type: "text", v: String(params.text ?? "") }];
+
+      await this.focusAndHighlight(el, `SELECT · ${targetList.map((t) => t.v).join(", ")}`);
       const options = Array.from(el.options);
-      const match = options.find((opt) =>
-        params.value !== undefined
-          ? opt.value === params.value
-          : opt.text.trim() === params.text || opt.text.includes(params.text)
-      );
-      if (!match) {
-        throw new Error(`Option not found (${params.value ?? params.text}).`);
+
+      if (el.multiple && (Array.isArray(params.values) || Array.isArray(params.texts))) {
+        for (const opt of options) {
+          opt.selected = false;
+        }
       }
-      el.value = match.value;
+
+      const selectedItems = [];
+      for (const target of targetList) {
+        const match = options.find((opt) =>
+          target.type === "value"
+            ? opt.value === target.v
+            : opt.text.trim() === target.v || opt.text.includes(target.v)
+        );
+        if (!match) {
+          throw new Error(`Option not found (${target.v}).`);
+        }
+        match.selected = true;
+        if (!el.multiple) {
+          el.value = match.value;
+        }
+        selectedItems.push({ value: match.value, text: match.text.trim() });
+      }
+
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
-      return { selected: true, label, value: match.value, text: match.text.trim() };
+      return {
+        selected: true,
+        multiple: Boolean(el.multiple),
+        label,
+        value: selectedItems[0]?.value,
+        text: selectedItems[0]?.text,
+        selectedOptions: selectedItems,
+      };
+    });
+
+    this.registerAction("check", async (params) => {
+      const el = this.snapshot.resolveTarget(params);
+      const targetChecked = Boolean(params.checked);
+      const label = params.label || this.snapshot.getElementLabel(el);
+
+      const getCurrentChecked = () => {
+        if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
+          return Boolean(el.checked);
+        }
+        if (el.hasAttribute("aria-checked")) {
+          return el.getAttribute("aria-checked") === "true";
+        }
+        throw new Error(
+          `Element <${el.tagName.toLowerCase()}> is not a checkbox, radio, or ARIA checkable control.`
+        );
+      };
+
+      const current = getCurrentChecked();
+      const { cx, cy } = await this.focusAndHighlight(
+        el,
+        `${targetChecked ? "CHECK" : "UNCHECK"} · ${label}`
+      );
+
+      if (current === targetChecked) {
+        return { checked: current, changed: false, label };
+      }
+
+      if (el instanceof HTMLInputElement && el.type === "radio" && !targetChecked) {
+        throw new Error("Radio buttons cannot be unchecked directly; select another radio option instead.");
+      }
+
+      const modFlags = {};
+      dispatchClickSequence(el, cx, cy, 1, buttonNameToCode("left"), modFlags);
+      let after = getCurrentChecked();
+      if (after === current && el instanceof HTMLInputElement) {
+        el.checked = targetChecked;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        after = Boolean(el.checked);
+      }
+
+      return { checked: after, changed: after !== current, label };
     });
 
     this.registerAction("press_key", (params) => {

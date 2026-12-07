@@ -178,20 +178,47 @@ export function registerActionTools(server, hub) {
 
   server.tool(
     "chrome_select_option",
-    "Select an option in a <select> dropdown by value or visible label text.",
+    "Select one or multiple options in a <select> dropdown by value/text (or values/texts arrays for <select multiple>).",
     {
       uid: z.string().optional().describe("Select element uid from chrome_snapshot"),
       selector: z.string().optional().describe("CSS selector fallback"),
       frameId: z.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
-      value: z.string().optional().describe("Option value attribute"),
-      text: z.string().optional().describe("Option visible text"),
+      value: z.string().optional().describe("Single option value attribute"),
+      text: z.string().optional().describe("Single option visible text"),
+      values: z.array(z.string()).optional().describe("Multiple option values (for <select multiple>)"),
+      texts: z.array(z.string()).optional().describe("Multiple option visible texts (for <select multiple>)"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
     },
-    ({ uid, selector, frameId, value, text, tabId }) =>
+    ({ uid, selector, frameId, value, text, values, texts, tabId }) =>
       withToolErrorHandling(async () => {
         if (!uid && !selector) throw new Error("Provide either uid or selector.");
-        if (value === undefined && text === undefined) throw new Error("Provide value or text.");
-        return hub.callExtension("select_option", { uid, selector, frameId, value, text, tabId });
+        if (
+          value === undefined &&
+          text === undefined &&
+          (!Array.isArray(values) || values.length === 0) &&
+          (!Array.isArray(texts) || texts.length === 0)
+        ) {
+          throw new Error("Provide value, text, values, or texts.");
+        }
+        return hub.callExtension("select_option", { uid, selector, frameId, value, text, values, texts, tabId });
+      })
+  );
+
+  server.tool(
+    "chrome_check",
+    "Idempotently set a checkbox, switch, or radio control to checked or unchecked (clicks only when current state differs).",
+    {
+      checked: z.boolean().describe("Desired checked state (true = checked, false = unchecked)"),
+      uid: z.string().optional().describe("Control uid from chrome_snapshot"),
+      selector: z.string().optional().describe("CSS selector fallback"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z.string().optional().describe("Optional short description shown in the on-page HUD"),
+    },
+    ({ checked, uid, selector, frameId, tabId, label }) =>
+      withToolErrorHandling(async () => {
+        if (!uid && !selector) throw new Error("Provide either uid or selector.");
+        return hub.callExtension("check", { checked, uid, selector, frameId, tabId, label });
       })
   );
 
@@ -284,6 +311,7 @@ export function registerActionTools(server, hub) {
               "set_input_files",
               "dialog",
               "select_option",
+              "check",
               "press_key",
               "scroll",
               "wait",

@@ -22,7 +22,22 @@
       this.themeButtons = Array.from(document.querySelectorAll("[data-theme-choice]"));
       this.accentSwatches = Array.from(document.querySelectorAll("[data-accent]"));
       this.guardEnabled = true;
+      this.storageSyncTimer = null;
       this.bindEvents();
+    }
+    /**
+     * 安全发送扩展消息，忽略 lastError 避免关闭或重载时产生控制台噪音
+     * @param {Record<string, any>} payload 消息对象
+     * @param {(res: any) => void} [cb] 回调
+     */
+    sendMessage(payload, cb) {
+      try {
+        chrome.runtime.sendMessage(payload, (res) => {
+          if (chrome.runtime.lastError) return;
+          if (typeof cb === "function") cb(res);
+        });
+      } catch {
+      }
     }
     /**
      * 根据状态对象刷新弹窗视图与主题变量
@@ -162,8 +177,14 @@
       this.clearLogsBtn.addEventListener("click", () => {
         chrome.runtime.sendMessage({ type: "hud_clear_logs" }, (s) => this.render(s));
       });
-      chrome.storage.onChanged.addListener(() => {
-        chrome.runtime.sendMessage({ type: "hud_get_state" }, (s) => this.render(s));
+      let debounceTimer = null;
+      chrome.storage.onChanged.addListener((_changes, area) => {
+        if (area !== "local") return;
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          this.sendMessage({ type: "hud_get_state" }, (s) => this.render(s));
+        }, 50);
       });
     }
     /**

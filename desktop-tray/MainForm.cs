@@ -162,22 +162,21 @@ namespace ChromeAgentBridgeTray
             _restartDaemonBtn = CreateFlatButton("重启服务", 18 + halfW + 12, 18, halfW, 36);
             _restartDaemonBtn.Click += (s, e) =>
             {
-                try
-                {
-                    _manager.RestartDaemon(_config.Port);
-                    RefreshStatus();
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(ex.Message, "重启失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
+                RunAsyncAction(
+                    delegate { _manager.RestartDaemon(_config.Port); },
+                    RefreshStatus,
+                    "重启失败"
+                );
             };
 
             _togglePauseBtn = CreateFlatButton("暂停 AI 操控", 18, 66, halfW, 36);
             _togglePauseBtn.Click += (s, e) =>
             {
-                _manager.SendControl(_config.Port, "toggle_pause");
-                RefreshStatus();
+                RunAsyncAction(
+                    delegate { _manager.SendControl(_config.Port, "toggle_pause"); },
+                    RefreshStatus,
+                    "切换暂停失败"
+                );
             };
 
             _autoStartBtn = CreateFlatButton("开机自启：关", 18 + halfW + 12, 66, halfW, 36);
@@ -192,15 +191,26 @@ namespace ChromeAgentBridgeTray
             _reloadExtBtn = CreateFlatButton("重载扩展刷新", 18 + halfW + 12, 114, halfW, 36);
             _reloadExtBtn.Click += (s, e) =>
             {
-                bool ok = _manager.SendControl(
-                    _config.Port,
-                    "reload_extension",
-                    new Dictionary<string, object> { { "refreshTabs", true } }
+                bool ok = false;
+                RunAsyncAction(
+                    delegate
+                    {
+                        ok = _manager.SendControl(
+                            _config.Port,
+                            "reload_extension",
+                            new Dictionary<string, object> { { "refreshTabs", true } }
+                        );
+                    },
+                    delegate
+                    {
+                        if (!ok)
+                        {
+                            MessageBox.Show("当前未检测到在线的 Chrome 扩展，请先确保扩展已启用连接。", "重载跳过", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                        RefreshStatus();
+                    },
+                    "重载失败"
                 );
-                if (!ok)
-                {
-                    MessageBox.Show("当前未检测到在线的 Chrome 扩展，请先确保扩展已启用连接。", "重载跳过", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
             };
 
             _hideTrayBtn = CreateFlatButton("隐藏到托盘", 18, 162, halfW, 36);
@@ -315,19 +325,73 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 切换深色/浅色主题并同步下发至 Chrome 扩展与页内 HUD
+        /// 在后台线程池执行可能涉及本地网络或进程启停的控制操作，完成后回到 UI 线程回调
+        /// </summary>
+        /// <param name="work">后台耗时操作</param>
+        /// <param name="onComplete">UI 线程完成回调</param>
+        /// <param name="errorTitle">异常提示标题</param>
+        private void RunAsyncAction(Action work, Action onComplete, string errorTitle)
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                Exception err = null;
+                try
+                {
+                    work();
+                }
+                catch (Exception ex)
+                {
+                    err = ex;
+                }
+
+                if (IsDisposed) return;
+                try
+                {
+                    if (IsHandleCreated)
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (IsDisposed) return;
+                            if (err != null)
+                            {
+                                MessageBox.Show(err.Message, errorTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }
+                            else if (onComplete != null)
+                            {
+                                onComplete();
+                            }
+                        }));
+                    }
+                }
+                catch
+                {
+                    // 忽略窗口关闭期间的回调异常
+                }
+            });
+        }
+
+        /// <summary>
+        /// 切换深色/浅色主题并异步同步下发至 Chrome 扩展与页内 HUD
         /// </summary>
         private void ToggleTheme()
         {
             _config.Theme = _config.Theme == "light" ? "dark" : "light";
             AppConfigStore.Save(_config);
             ApplyTheme();
-            _manager.SendControl(
-                _config.Port,
-                "set_theme",
-                new Dictionary<string, object> { { "theme", _config.Theme } }
+            string nextTheme = _config.Theme;
+            int port = _config.Port;
+            RunAsyncAction(
+                delegate
+                {
+                    _manager.SendControl(
+                        port,
+                        "set_theme",
+                        new Dictionary<string, object> { { "theme", nextTheme } }
+                    );
+                },
+                RefreshStatus,
+                "同步主题失败"
             );
-            RefreshStatus();
         }
 
         /// <summary>
@@ -348,7 +412,7 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 保存新监听端口并在守护运行中时自动重启生效
+        /// 保存新监听端口并在守护运行中时异步重启生效
         /// </summary>
         private void ApplyPort()
         {
@@ -362,32 +426,40 @@ namespace ChromeAgentBridgeTray
             AppConfigStore.Save(_config);
             if (_manager.IsManagedDaemonRunning)
             {
-                _manager.RestartDaemon(_config.Port);
+                RunAsyncAction(
+                    delegate { _manager.RestartDaemon(nextPort); },
+                    RefreshStatus,
+                    "切换端口重启失败"
+                );
             }
-            RefreshStatus();
+            else
+            {
+                RefreshStatus();
+            }
         }
 
         /// <summary>
-        /// 启停当前托盘程序管理的桥接守护进程
+        /// 异步启停当前托盘程序管理的桥接守护进程
         /// </summary>
         private void ToggleDaemon()
         {
-            try
-            {
-                if (_manager.IsManagedDaemonRunning)
+            bool stopping = _manager.IsManagedDaemonRunning;
+            int port = _config.Port;
+            RunAsyncAction(
+                delegate
                 {
-                    _manager.StopDaemon();
-                }
-                else
-                {
-                    _manager.StartDaemon(_config.Port);
-                }
-                RefreshStatus();
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(ex.Message, "操作失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+                    if (stopping)
+                    {
+                        _manager.StopDaemon();
+                    }
+                    else
+                    {
+                        _manager.StartDaemon(port);
+                    }
+                },
+                RefreshStatus,
+                "操作失败"
+            );
         }
 
         /// <summary>

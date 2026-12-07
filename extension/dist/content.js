@@ -309,6 +309,10 @@
       this.logsDrawerOpen = false;
       this.currentDock = "bottom";
       this.lastHudState = null;
+      this.lastOffsetCss = null;
+      this.lastLogsSignature = null;
+      this.onStorageChanged = null;
+      this.onVisibilityChange = null;
       this.host = document.createElement("div");
       this.host.id = "agy-chrome-bridge-host";
       this.host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;margin:0;padding:0;border:0;";
@@ -388,6 +392,45 @@
       }
     }
     /**
+     * 安全发送扩展内部消息（检查上下文有效性并忽略 lastError）
+     * @param {Record<string, any>} message 消息体
+     * @param {(response: any) => void} [onSuccess] 成功回调
+     */
+    safeSendMessage(message, onSuccess) {
+      try {
+        if (!chrome.runtime?.id) return;
+        chrome.runtime.sendMessage(message, (res) => {
+          if (chrome.runtime.lastError) return;
+          if (typeof onSuccess === "function" && res !== void 0) {
+            onSuccess(res);
+          }
+        });
+      } catch {
+      }
+    }
+    /**
+     * 销毁当前 HUD 控制器并移除所有全局事件监听器与定时器
+     */
+    destroy() {
+      if (this.highlightTimer) {
+        clearTimeout(this.highlightTimer);
+        this.highlightTimer = null;
+      }
+      if (this.onStorageChanged) {
+        try {
+          chrome.storage.onChanged.removeListener(this.onStorageChanged);
+        } catch {
+        }
+        this.onStorageChanged = null;
+      }
+      if (this.onVisibilityChange) {
+        document.removeEventListener("visibilitychange", this.onVisibilityChange);
+        this.onVisibilityChange = null;
+      }
+      this.host?.remove();
+      this.pageOffsetStyle?.remove();
+    }
+    /**
      * 绑定 HUD 按钮交互与存储增量同步事件
      */
     bindUiEvents() {
@@ -396,40 +439,36 @@
         const nextDock = order[(order.indexOf(this.currentDock) + 1) % order.length];
         this.logsDrawerOpen = false;
         this.logPanelEl.classList.remove("open");
-        chrome.runtime.sendMessage(
-          { type: "hud_set_dock", dock: nextDock },
-          (s) => this.renderState(s)
-        );
+        this.safeSendMessage({ type: "hud_set_dock", dock: nextDock }, (s) => this.renderState(s));
       });
       this.logsBtnEl.addEventListener("click", () => {
         this.logsDrawerOpen = !this.logsDrawerOpen;
         this.logPanelEl.classList.toggle("open", this.logsDrawerOpen);
+        if (this.logsDrawerOpen && this.lastHudState) {
+          this.renderLogsIfDirty(this.lastHudState.actionLog);
+        }
       });
       this.pauseBtnEl.addEventListener("click", () => {
-        chrome.runtime.sendMessage({ type: "hud_toggle_pause" }, (s) => this.renderState(s));
+        this.safeSendMessage({ type: "hud_toggle_pause" }, (s) => this.renderState(s));
       });
       this.hideBtnEl.addEventListener("click", () => {
         this.logsDrawerOpen = false;
         this.logPanelEl.classList.remove("open");
-        chrome.runtime.sendMessage(
+        this.safeSendMessage(
           { type: "hud_set_visibility", visible: false },
           (s) => this.renderState(s)
         );
       });
       this.clearBtnEl.addEventListener("click", () => {
-        chrome.runtime.sendMessage({ type: "hud_clear_logs" }, (s) => this.renderState(s));
+        this.safeSendMessage({ type: "hud_clear_logs" }, (s) => this.renderState(s));
       });
-      chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
-        if (!chrome.runtime.lastError && state) {
-          this.renderState(state);
-        }
+      this.safeSendMessage({ type: "hud_get_state" }, (state) => {
+        this.renderState(state);
       });
-      chrome.storage.onChanged.addListener((changes, area) => {
+      this.onStorageChanged = (changes, area) => {
         if (area !== "local") return;
         if (!this.lastHudState) {
-          chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
-            if (!chrome.runtime.lastError && state) this.renderState(state);
-          });
+          this.safeSendMessage({ type: "hud_get_state" }, (state) => this.renderState(state));
           return;
         }
         const keys = [
@@ -452,32 +491,34 @@
           }
         }
         if (dirty) this.renderState(next);
-      });
-      document.addEventListener("visibilitychange", () => {
+      };
+      chrome.storage.onChanged.addListener(this.onStorageChanged);
+      this.onVisibilityChange = () => {
         if (document.visibilityState === "visible") {
-          chrome.runtime.sendMessage({ type: "hud_get_state" }, (state) => {
-            if (!chrome.runtime.lastError && state) this.renderState(state);
-          });
+          this.safeSendMessage({ type: "hud_get_state" }, (state) => this.renderState(state));
         }
-      });
+      };
+      document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
     /**
-     * 为页面根元素注入内边距，避免停靠栏遮挡网页本身按钮
+     * 为页面根元素注入内边距，避免停靠栏遮挡网页本身按钮（带规则缓存避免重复重算）
      * @param {boolean} visible HUD 是否显示
      * @param {"bottom" | "top" | "right"} dock 停靠方向
      */
     applyPageOffset(visible, dock) {
-      if (!visible) {
-        this.pageOffsetStyle.textContent = "";
-        return;
+      let nextCss = "";
+      if (visible) {
+        if (dock === "top") {
+          nextCss = `html { padding-top: ${BAR_HEIGHT}px !important; box-sizing: border-box !important; }`;
+        } else if (dock === "right") {
+          nextCss = `html { padding-right: ${SIDEBAR_WIDTH}px !important; box-sizing: border-box !important; }`;
+        } else {
+          nextCss = `html { padding-bottom: ${BAR_HEIGHT}px !important; box-sizing: border-box !important; }`;
+        }
       }
-      if (dock === "top") {
-        this.pageOffsetStyle.textContent = `html { padding-top: ${BAR_HEIGHT}px !important; box-sizing: border-box !important; }`;
-      } else if (dock === "right") {
-        this.pageOffsetStyle.textContent = `html { padding-right: ${SIDEBAR_WIDTH}px !important; box-sizing: border-box !important; }`;
-      } else {
-        this.pageOffsetStyle.textContent = `html { padding-bottom: ${BAR_HEIGHT}px !important; box-sizing: border-box !important; }`;
-      }
+      if (nextCss === this.lastOffsetCss) return;
+      this.lastOffsetCss = nextCss;
+      this.pageOffsetStyle.textContent = nextCss;
     }
     /**
      * 应用自定义主题配色到 Shadow DOM CSS 变量
@@ -589,7 +630,19 @@
       }
       this.currentMsgEl.textContent = state.hudMessage || "\u5F85\u547D\u4E2D";
       this.currentMsgEl.title = state.hudMessage || "";
-      const logs = Array.isArray(state.actionLog) ? state.actionLog.slice(0, 12) : [];
+      if (this.logsDrawerOpen) {
+        this.renderLogsIfDirty(state.actionLog);
+      }
+    }
+    /**
+     * 仅当日志内容指纹发生变化时才重建时间线 DOM 列表
+     * @param {Array<{ ts?: string, text?: string }>} actionLog 日志数组
+     */
+    renderLogsIfDirty(actionLog) {
+      const logs = Array.isArray(actionLog) ? actionLog.slice(0, 12) : [];
+      const signature = logs.length === 0 ? "empty" : `${logs.length}:${logs[0]?.ts || ""}:${logs[0]?.text || ""}:${logs[logs.length - 1]?.ts || ""}`;
+      if (signature === this.lastLogsSignature) return;
+      this.lastLogsSignature = signature;
       this.logListEl.innerHTML = "";
       if (logs.length === 0) {
         const empty = document.createElement("div");
@@ -598,6 +651,7 @@
         this.logListEl.appendChild(empty);
         return;
       }
+      const frag = document.createDocumentFragment();
       for (const item of logs) {
         const row = document.createElement("div");
         row.className = "agy-log-item";
@@ -609,8 +663,9 @@
         textSpan.textContent = item.text || "";
         row.appendChild(tsSpan);
         row.appendChild(textSpan);
-        this.logListEl.appendChild(row);
+        frag.appendChild(row);
       }
+      this.logListEl.appendChild(frag);
     }
     /**
      * 移动页面内持久虚拟光标到指定视口坐标
@@ -684,6 +739,10 @@
     "[role='combobox']",
     "[role='tab']",
     "[role='menuitem']",
+    "[role='checkbox']",
+    "[role='radio']",
+    "[role='switch']",
+    "[role='option']",
     "[role='slider']",
     "[draggable='true']",
     "[contenteditable='true']",
@@ -933,6 +992,19 @@
       if ("value" in el && typeof el.value === "string" && el.value) {
         item.value = el.type === "password" ? "***" : el.value.slice(0, 60);
       }
+      if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
+        item.checked = Boolean(el.checked);
+      } else if (el.hasAttribute("aria-checked")) {
+        item.checked = el.getAttribute("aria-checked") === "true";
+      }
+      if (el.hasAttribute("aria-expanded")) {
+        item.expanded = el.getAttribute("aria-expanded") === "true";
+      }
+      if (el.hasAttribute("aria-selected")) {
+        item.selected = el.getAttribute("aria-selected") === "true";
+      }
+      if (el.multiple) item.multiple = true;
+      if (el.readOnly) item.readOnly = true;
       if (el.disabled) item.disabled = true;
       item.rect = {
         x: Math.round(rect.left),
@@ -1622,7 +1694,8 @@
         if (typeof el.focus === "function") {
           el.focus({ preventScroll: true });
         }
-        const nextVal = params.clear === false ? `${el.value || ""}${params.text}` : params.text;
+        const existing = el.isContentEditable ? el.textContent || "" : el.value || "";
+        const nextVal = params.clear === false ? `${existing}${params.text}` : params.text;
         setNativeValue(el, nextVal);
         if (params.pressEnter) {
           const enterInit = buildKeyInit("Enter", {});
@@ -1641,18 +1714,75 @@
           throw new Error(`Target element is <${el.tagName.toLowerCase()}>, expected <select>.`);
         }
         const label = this.snapshot.getElementLabel(el);
-        await this.focusAndHighlight(el, `SELECT \xB7 ${params.text || params.value}`);
+        const targetList = Array.isArray(params.values) ? params.values.map((v) => ({ type: "value", v: String(v) })) : Array.isArray(params.texts) ? params.texts.map((v) => ({ type: "text", v: String(v) })) : params.value !== void 0 ? [{ type: "value", v: String(params.value) }] : [{ type: "text", v: String(params.text ?? "") }];
+        await this.focusAndHighlight(el, `SELECT \xB7 ${targetList.map((t) => t.v).join(", ")}`);
         const options = Array.from(el.options);
-        const match = options.find(
-          (opt) => params.value !== void 0 ? opt.value === params.value : opt.text.trim() === params.text || opt.text.includes(params.text)
-        );
-        if (!match) {
-          throw new Error(`Option not found (${params.value ?? params.text}).`);
+        if (el.multiple && (Array.isArray(params.values) || Array.isArray(params.texts))) {
+          for (const opt of options) {
+            opt.selected = false;
+          }
         }
-        el.value = match.value;
+        const selectedItems = [];
+        for (const target of targetList) {
+          const match = options.find(
+            (opt) => target.type === "value" ? opt.value === target.v : opt.text.trim() === target.v || opt.text.includes(target.v)
+          );
+          if (!match) {
+            throw new Error(`Option not found (${target.v}).`);
+          }
+          match.selected = true;
+          if (!el.multiple) {
+            el.value = match.value;
+          }
+          selectedItems.push({ value: match.value, text: match.text.trim() });
+        }
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
-        return { selected: true, label, value: match.value, text: match.text.trim() };
+        return {
+          selected: true,
+          multiple: Boolean(el.multiple),
+          label,
+          value: selectedItems[0]?.value,
+          text: selectedItems[0]?.text,
+          selectedOptions: selectedItems
+        };
+      });
+      this.registerAction("check", async (params) => {
+        const el = this.snapshot.resolveTarget(params);
+        const targetChecked = Boolean(params.checked);
+        const label = params.label || this.snapshot.getElementLabel(el);
+        const getCurrentChecked = () => {
+          if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
+            return Boolean(el.checked);
+          }
+          if (el.hasAttribute("aria-checked")) {
+            return el.getAttribute("aria-checked") === "true";
+          }
+          throw new Error(
+            `Element <${el.tagName.toLowerCase()}> is not a checkbox, radio, or ARIA checkable control.`
+          );
+        };
+        const current = getCurrentChecked();
+        const { cx, cy } = await this.focusAndHighlight(
+          el,
+          `${targetChecked ? "CHECK" : "UNCHECK"} \xB7 ${label}`
+        );
+        if (current === targetChecked) {
+          return { checked: current, changed: false, label };
+        }
+        if (el instanceof HTMLInputElement && el.type === "radio" && !targetChecked) {
+          throw new Error("Radio buttons cannot be unchecked directly; select another radio option instead.");
+        }
+        const modFlags = {};
+        dispatchClickSequence(el, cx, cy, 1, buttonNameToCode("left"), modFlags);
+        let after = getCurrentChecked();
+        if (after === current && el instanceof HTMLInputElement) {
+          el.checked = targetChecked;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          after = Boolean(el.checked);
+        }
+        return { checked: after, changed: after !== current, label };
       });
       this.registerAction("press_key", (params) => {
         const el = params.uid || params.selector ? this.snapshot.resolveTarget(params) : document.activeElement || document.body;
@@ -2038,8 +2168,12 @@
         chrome.runtime.onMessage.removeListener(onMessage);
       } catch {
       }
-      hud.host?.remove();
-      hud.pageOffsetStyle?.remove();
+      if (typeof hud.destroy === "function") {
+        hud.destroy();
+      } else {
+        hud.host?.remove();
+        hud.pageOffsetStyle?.remove();
+      }
       window.__AGY_CHROME_BRIDGE_LOADED__ = false;
     };
   })();

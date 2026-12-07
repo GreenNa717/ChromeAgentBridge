@@ -1314,6 +1314,7 @@ var DOM_ACTIONS = /* @__PURE__ */ new Set([
   "drag",
   "fill",
   "select_option",
+  "check",
   "press_key",
   "scroll",
   "wait",
@@ -1335,6 +1336,7 @@ var MUTATING_ACTIONS = /* @__PURE__ */ new Set([
   "set_input_files",
   "dialog",
   "select_option",
+  "check",
   "press_key",
   "scroll",
   "wait",
@@ -1691,7 +1693,9 @@ function summarizeDomAction(action, params) {
     case "dialog":
       return `\u6B63\u5728\u5904\u7406\u5F39\u7A97: ${params.action || "status"}`;
     case "select_option":
-      return `\u6B63\u5728\u9009\u62E9\u4E0B\u62C9\u9879: ${params.text || params.value}`;
+      return `\u6B63\u5728\u9009\u62E9\u4E0B\u62C9\u9879: ${params.text || params.value || (params.texts || params.values || []).join(", ")}`;
+    case "check":
+      return `${params.checked ? "\u6B63\u5728\u52FE\u9009" : "\u6B63\u5728\u53D6\u6D88\u52FE\u9009"}: ${targetDesc}`;
     case "press_key":
       return `\u6B63\u5728\u6309\u952E: ${params.modifiers?.length ? `${params.modifiers.join("+")}+` : ""}${params.key}`;
     case "scroll":
@@ -1724,6 +1728,8 @@ function recordDomCompletionLog(action, params, result) {
     pushActionLog("done", `\u5DF2\u5904\u7406\u539F\u751F\u5F39\u7A97: ${params.action || "status"}`);
   } else if (action === "select_option") {
     pushActionLog("done", `\u5DF2\u9009\u62E9: ${result?.label || params.text || params.value}`);
+  } else if (action === "check") {
+    pushActionLog("done", `${result?.checked ? "\u5DF2\u52FE\u9009" : "\u5DF2\u53D6\u6D88\u52FE\u9009"}: ${result?.label || targetDesc}`);
   } else if (action === "snapshot") {
     pushActionLog("idle", `\u5DF2\u626B\u63CF\u9875\u9762 (${result?.elements?.length ?? 0} \u4E2A\u5143\u7D20)`);
   }
@@ -2089,6 +2095,7 @@ async function handleAction(action, params) {
     case "drag":
     case "fill":
     case "select_option":
+    case "check":
     case "press_key":
     case "scroll":
     case "wait":
