@@ -27,12 +27,16 @@ class PopupController {
     this.protectedDomainsInput = document.getElementById("protectedDomainsInput");
     this.guardToggleBtn = document.getElementById("guardToggleBtn");
     this.saveProtectionBtn = document.getElementById("saveProtectionBtn");
+    this.isolationToggleBtn = document.getElementById("isolationToggleBtn");
+    this.authTabBtn = document.getElementById("authTabBtn");
     this.dockButtons = Array.from(document.querySelectorAll("[data-dock]"));
     this.themeButtons = Array.from(document.querySelectorAll("[data-theme-choice]"));
     this.accentSwatches = Array.from(document.querySelectorAll("[data-accent]"));
 
     /** 当前是否开启高风险操作确认 */
     this.guardEnabled = true;
+    /** 当前是否开启标签页白名单隔离 */
+    this.allowedTabsOnly = false;
     /** 存储变更防抖定时器 */
     this.storageSyncTimer = null;
 
@@ -115,6 +119,28 @@ class PopupController {
       ? "高风险确认：已开启"
       : "高风险确认：已关闭";
     this.guardToggleBtn.className = this.guardEnabled ? "good" : "";
+
+    this.allowedTabsOnly = Boolean(state.allowedTabsOnly);
+    if (this.isolationToggleBtn) {
+      this.isolationToggleBtn.textContent = this.allowedTabsOnly
+        ? "标签页隔离：已开启"
+        : "标签页隔离：已关闭";
+      this.isolationToggleBtn.className = this.allowedTabsOnly ? "good" : "";
+    }
+    if (this.authTabBtn) {
+      this.authTabBtn.disabled = !this.allowedTabsOnly;
+      chrome.tabs?.query({ active: true, lastFocusedWindow: true }, (tabs) => {
+        if (chrome.runtime.lastError || !tabs?.[0]) return;
+        const authorizedList = Array.isArray(state.authorizedTabIds) ? state.authorizedTabIds : [];
+        const isAuth = authorizedList.includes(tabs[0].id);
+        this.authTabBtn.textContent = !this.allowedTabsOnly
+          ? "授权当前页"
+          : isAuth
+            ? "撤销当前页授权"
+            : "授权当前页";
+        this.authTabBtn.className = this.allowedTabsOnly && !isAuth ? "primary" : "";
+      });
+    }
   }
 
   /**
@@ -177,6 +203,26 @@ class PopupController {
         }
       );
     });
+
+    if (this.isolationToggleBtn) {
+      this.isolationToggleBtn.addEventListener("click", () => {
+        this.sendMessage(
+          {
+            type: "popup_set_tab_isolation",
+            allowedTabsOnly: !this.allowedTabsOnly,
+          },
+          (s) => this.render(s)
+        );
+      });
+    }
+
+    if (this.authTabBtn) {
+      this.authTabBtn.addEventListener("click", () => {
+        this.sendMessage({ type: "popup_toggle_active_tab_auth" }, (res) => {
+          if (res?.state) this.render(res.state);
+        });
+      });
+    }
 
     this.saveWsBtn.addEventListener("click", () => {
       chrome.runtime.sendMessage(

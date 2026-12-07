@@ -5,7 +5,7 @@
 - **零侵入直连日常浏览器**：无需开启 `chrome://inspect/#remote-debugging`，直接复用日常 Chrome 的全部登录态与 Cookie，不抢占宿主桌面鼠标键盘焦点。
 - **Hub / Peer 多会话中继与来源校验**：多路 MCP 会话自动通过 `127.0.0.1:18923` 复用同一扩展通道；Hub 退出后 Peer 自动竞选接管，且对 WebSocket 与 HTTP `/control` 实施 `Origin` 校验，防止恶意网页劫持。
 - **跨 iframe 与 Shadow DOM 穿透**：自动并发采集顶层与多层嵌套 iframe（`f<frameId>_e1`）及开放 Shadow DOM（支持 `host >>> inner` 语法）内的交互元素与滚动容器。
-- **页面内简洁可视化与安全护栏**：提供虚拟光标、实线定位框、可自定义主题与强调色的停靠状态栏（HUD），支持受保护域名、高风险操作自动暂停确认与一键人工接管。
+- **页面内简洁可视化与多重安全护栏**：提供虚拟光标、实线定位框、可自定义主题与强调色的停靠状态栏（HUD），支持受保护域名、高风险操作自动暂停确认、**标签页白名单隔离与 `ChromeBridge` 分组标识**，以及一键人工接管。
 - **Windows 搜索与托盘守护**：构建生成的 `dist/ChromeAgentBridge.exe` 自动注册到 Windows 开始菜单（可在 Windows 搜索直接搜到 `ChromeAgentBridge`），支持后台守护、异步状态刷新、开机静默自启、关闭隐藏到托盘及完全退出。
 
 ## 目录结构
@@ -18,7 +18,7 @@ ChromeAgentBridge/
 │     ├─ index.js           # MCP Stdio / --daemon 纯守护引导
 │     ├─ config/constants.js
 │     ├─ bridge/ws-hub.js   # Hub/Peer 状态机、Origin 校验与本地 HTTP 接口
-│     └─ tools/             # 模块化 MCP 工具集（共 30 个工具）
+│     └─ tools/             # 模块化 MCP 工具集（共 31 个工具）
 │        ├─ registry.js
 │        ├─ status-tools.js # 状态、调试器、HUD、弹窗与扩展重载
 │        ├─ tab-tools.js    # 标签页生命周期与历史导航
@@ -37,7 +37,7 @@ ChromeAgentBridge/
 └─ scripts/build.mjs        # 一键并行编译 JS、打包 .exe、注册快捷方式并触发扩展重载
 ```
 
-## MCP 工具列表（共 30 个）
+## MCP 工具列表（共 31 个）
 
 ### 状态与控制（`status-tools.js`）
 | 工具名 | 说明 |
@@ -51,7 +51,8 @@ ChromeAgentBridge/
 ### 标签页与导航（`tab-tools.js`）
 | 工具名 | 说明 |
 | --- | --- |
-| `chrome_list_tabs` | 列出桌面 Chrome 所有已打开标签页 |
+| `chrome_list_tabs` | 列出桌面 Chrome 所有已打开标签页（含隔离模式授权状态） |
+| `chrome_search_tabs` | 按标题、URL 与可选正文内容并发检索所有已打开标签页 |
 | `chrome_open_tab` | 打开新标签页并等待初次加载完成 |
 | `chrome_navigate` | 导航指定或当前活跃标签页到目标 URL 并等待加载 |
 | `chrome_reload_tab` | 刷新标签页（支持 `bypassCache` 强制跳过缓存） |
@@ -62,7 +63,7 @@ ChromeAgentBridge/
 ### 页面感知与截图（`inspect-tools.js`）
 | 工具名 | 说明 |
 | --- | --- |
-| `chrome_snapshot` | 采集交互元素（含跨 iframe、开放 Shadow DOM 及 `checked`/`expanded`/`selected` 状态）与滚动容器 `uid`，支持 `viewportOnly` |
+| `chrome_snapshot` | 采集交互元素（含跨 iframe、开放 Shadow DOM 及 `checked`/`expanded`/`selected` 状态）与滚动容器 `uid`，支持 `viewportOnly` 与 `compact`（精简无障碍语义视图） |
 | `chrome_get_text` | 读取整页或指定 CSS 选择器（支持 `>>>` 穿透 Shadow DOM）的可见文本 |
 | `chrome_screenshot` | 截取可见视口、局部元素裁剪放大，或 `fullPage: true` 整页长截图 |
 
@@ -104,3 +105,9 @@ ChromeAgentBridge/
 3. **启动托盘或连接 MCP**：
    - 可直接在 Windows 搜索输入 `ChromeAgentBridge` 打开托盘程序守护本地服务，或由 Antigravity / IDE 通过 `node mcp-server/index.js` 自动启动。
    - 托盘配置保存在 `%LOCALAPPDATA%\ChromeAgentBridge\config.json`，支持自定义 `Port`、`Theme`、`AutoStartDaemon` 与可选的 `NodePath`（留空则自动探测 `PATH` / `NVM_SYMLINK` / 常见安装目录）。
+
+## 设计定位与同类对比要点
+
+- **核心定位**：专精**日常桌面 Chrome 网页直连**（复用全部登录态、Cookie 与风控指纹，不占桌面键鼠焦点、不弹 `remote-debugging` 确认框）。
+- **多会话与断连容错**：通过 `Hub/Peer` 中继 + 25s 协议心跳看门狗，解决多 AI 会话互踢与 MV3 Service Worker 休眠断连痛点。
+- **边界说明**：原生系统窗口（OS 设置、桌面客户端、本地文件管理器）与云端 CI/CD 并发无头压测不属于扩展桥接能力范围，分别由桌面级 Computer Use（如 `Cua` / `UFO`）与标准 `Playwright` 无头测试承担。

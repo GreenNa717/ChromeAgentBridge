@@ -5,6 +5,7 @@
   "description": "通过本地 WebSocket MCP 直连日常桌面 Chrome，支持跨 iframe、原生弹窗、文件上传、可视化 HUD 与自定义主题。",
   "permissions": [
     "tabs",
+    "tabGroups",
     "scripting",
     "storage",
     "alarms",

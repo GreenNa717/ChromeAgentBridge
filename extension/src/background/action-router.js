@@ -21,6 +21,10 @@ import {
   isProtectedTabApproved,
   approveCurrentTabAfterResume,
   clearApprovedProtectedTabs,
+  authorizeTab,
+  revokeTabAuthorization,
+  isTabAuthorized,
+  getAuthorizedTabIds,
 } from "../storage/state-store.js";
 import {
   detachDebugger,
@@ -111,7 +115,46 @@ export function initTabTrackingListeners() {
     recentOpenedByOpener.delete(tabId);
     tabFrameMetaMap.delete(tabId);
     tabSnapshotLabels.delete(tabId);
+    revokeTabAuthorization(tabId);
   });
+}
+
+/**
+ * 在支持 `chrome.tabGroups` 的环境中将已授权标签页归入统一的 `ChromeBridge` 蓝色分组
+ * @param {number} tabId 标签页 ID
+ * @returns {Promise<void>}
+ */
+export async function assignTabToBridgeGroup(tabId) {
+  if (!chrome.tabs?.group || !chrome.tabGroups?.query) return;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || !tab.id) return;
+    const existing = await chrome.tabGroups.query({ windowId: tab.windowId, title: "ChromeBridge" });
+    if (existing.length > 0) {
+      await chrome.tabs.group({ tabIds: [tab.id], groupId: existing[0].id });
+    } else {
+      const groupId = await chrome.tabs.group({
+        tabIds: [tab.id],
+        createProperties: { windowId: tab.windowId },
+      });
+      await chrome.tabGroups.update(groupId, { title: "ChromeBridge", color: "blue" });
+    }
+  } catch {
+    // 忽略低版本 Chrome 或特殊窗口不支持标签页分组的异常
+  }
+}
+
+/**
+ * 在开启标签页白名单隔离模式时校验目标标签页是否已获得 AI 操作授权
+ * @param {chrome.tabs.Tab | { id: number, title?: string }} tab 目标标签页
+ */
+function enforceTabIsolation(tab) {
+  if (!runtimeState.allowedTabsOnly) return;
+  if (!tab || !isTabAuthorized(tab.id)) {
+    throw new Error(
+      `当前已开启「标签页隔离模式」，标签页 #${tab?.id ?? "?"}（${tab?.title || "未命名"}）尚未授权 AI 操控。请先通过 chrome_open_tab 新建标签页，或在扩展弹窗点击「授权当前页」。`
+    );
+  }
 }
 
 /**
@@ -520,6 +563,10 @@ async function detectOpenedChildTab(openerTabId, actionStartTime) {
     if (tab.active) {
       runtimeState.lastControlledTabId = tab.id;
     }
+    authorizeTab(tab.id);
+    if (runtimeState.allowedTabsOnly) {
+      await assignTabToBridgeGroup(tab.id);
+    }
     return info;
   } catch {
     return null;
@@ -635,6 +682,8 @@ export async function handleAction(action, params) {
       hudMessage: runtimeState.hudMessage,
       protectedDomains: runtimeState.protectedDomains,
       guardSensitiveActions: runtimeState.guardSensitiveActions,
+      allowedTabsOnly: runtimeState.allowedTabsOnly,
+      authorizedTabIds: getAuthorizedTabIds(),
       lastControlledTabId: runtimeState.lastControlledTabId,
       debuggerAttachedTabs: getAttachedTabIds(),
       tabCount: tabs.length,
@@ -709,13 +758,97 @@ export async function handleAction(action, params) {
       const tabs = await chrome.tabs.query({});
       return {
         lastControlledTabId: runtimeState.lastControlledTabId,
+        allowedTabsOnly: runtimeState.allowedTabsOnly,
         tabs: tabs.map((t) => ({
           tabId: t.id,
           windowId: t.windowId,
           active: t.active,
+          authorized: isTabAuthorized(t.id),
           title: t.title,
           url: t.url,
         })),
+      };
+    }
+
+    case "search_tabs": {
+      const query = String(params.query || "").trim();
+      if (!query) throw new Error("query cannot be empty.");
+      const caseSensitive = Boolean(params.caseSensitive);
+      const searchContent = Boolean(params.searchContent);
+      const maxResults = Math.max(1, Math.min(50, params.maxResults ?? 15));
+      const needle = caseSensitive ? query : query.toLowerCase();
+
+      const allTabs = await chrome.tabs.query({});
+      const matches = [];
+      const needContentCheck = [];
+
+      for (const t of allTabs) {
+        if (!t.id) continue;
+        const title = t.title || "";
+        const url = t.url || "";
+        const titleHay = caseSensitive ? title : title.toLowerCase();
+        const urlHay = caseSensitive ? url : url.toLowerCase();
+        const hitTitle = titleHay.includes(needle);
+        const hitUrl = urlHay.includes(needle);
+        if (hitTitle || hitUrl) {
+          matches.push({
+            tabId: t.id,
+            windowId: t.windowId,
+            active: Boolean(t.active),
+            authorized: isTabAuthorized(t.id),
+            matchedBy: hitTitle && hitUrl ? "title+url" : hitTitle ? "title" : "url",
+            title,
+            url,
+          });
+        } else if (searchContent && isInjectableUrl(url) && isTabAuthorized(t.id)) {
+          needContentCheck.push(t);
+        }
+      }
+
+      if (searchContent && needContentCheck.length > 0 && matches.length < maxResults) {
+        const settled = await Promise.allSettled(
+          needContentCheck.map((t) =>
+            Promise.race([
+              sendToTabContent(
+                t.id,
+                {
+                  type: "dom_action",
+                  action: "search_text",
+                  params: { query, caseSensitive },
+                },
+                true,
+                0
+              )
+                .then((res) => ({ tab: t, res }))
+                .catch(() => null),
+              new Promise((resolve) => setTimeout(() => resolve(null), 600)),
+            ])
+          )
+        );
+        for (const item of settled) {
+          if (matches.length >= maxResults) break;
+          if (item.status !== "fulfilled" || !item.value) continue;
+          const { tab: t, res } = item.value;
+          if (res?.matched) {
+            matches.push({
+              tabId: t.id,
+              windowId: t.windowId,
+              active: Boolean(t.active),
+              authorized: true,
+              matchedBy: "content",
+              snippet: res.snippet,
+              title: t.title || "",
+              url: t.url || "",
+            });
+          }
+        }
+      }
+
+      return {
+        query,
+        totalOpenTabs: allTabs.length,
+        matchCount: Math.min(maxResults, matches.length),
+        results: matches.slice(0, maxResults),
       };
     }
 
@@ -726,6 +859,10 @@ export async function handleAction(action, params) {
         url: params.url,
         active: params.active ?? true,
       });
+      authorizeTab(created.id);
+      if (runtimeState.allowedTabsOnly) {
+        await assignTabToBridgeGroup(created.id);
+      }
       runtimeState.lastControlledTabId = created.id;
       const loaded = await waitForTabLoad(created.id);
       pushActionLog("done", `已打开: ${loaded.title || loaded.url || params.url}`);
@@ -739,6 +876,7 @@ export async function handleAction(action, params) {
 
     case "navigate": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       pushActionLog("working", `正在跳转: ${params.url}`);
       schedulePersistAndBroadcast(0);
       await chrome.tabs.update(tab.id, { url: params.url });
@@ -754,6 +892,7 @@ export async function handleAction(action, params) {
 
     case "reload_tab": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       pushActionLog("working", `正在刷新页面: ${tab.title || tab.url}`);
       schedulePersistAndBroadcast(0);
       await chrome.tabs.reload(tab.id, { bypassCache: Boolean(params.bypassCache) });
@@ -770,6 +909,7 @@ export async function handleAction(action, params) {
 
     case "history": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       const dir = params.direction === "forward" ? "forward" : "back";
       pushActionLog("working", dir === "forward" ? "正在前进历史页..." : "正在后退历史页...");
       schedulePersistAndBroadcast(0);
@@ -791,6 +931,7 @@ export async function handleAction(action, params) {
 
     case "select_tab": {
       const tab = await chrome.tabs.get(params.tabId);
+      enforceTabIsolation(tab);
       await chrome.tabs.update(tab.id, { active: true });
       await chrome.windows.update(tab.windowId, { focused: true });
       runtimeState.lastControlledTabId = tab.id;
@@ -800,6 +941,8 @@ export async function handleAction(action, params) {
     }
 
     case "close_tab": {
+      const tab = await chrome.tabs.get(params.tabId);
+      enforceTabIsolation(tab);
       await detachDebugger(params.tabId).catch(() => {});
       await chrome.tabs.remove(params.tabId);
       if (runtimeState.lastControlledTabId === params.tabId) {
@@ -812,12 +955,14 @@ export async function handleAction(action, params) {
 
     case "detach_debugger": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       const detached = await detachDebugger(tab.id);
       return { tabId: tab.id, detached };
     }
 
     case "dialog": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       pushActionLog("working", summarizeDomAction("dialog", params));
       const res = await handleDialogAction(tab.id, params);
       recordDomCompletionLog("dialog", params, res);
@@ -827,6 +972,7 @@ export async function handleAction(action, params) {
 
     case "set_input_files": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       await enforceProtectionGuard(tab, "set_input_files", params);
       const { frameId, localParams } = normalizeFrameParams(params);
       pushActionLog("working", summarizeDomAction("set_input_files", params));
@@ -844,6 +990,7 @@ export async function handleAction(action, params) {
 
     case "screenshot": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       const { frameId, localParams } = normalizeFrameParams(params);
       const frameOffset = await resolveFrameViewportOffset(tab.id, frameId);
       return captureTabScreenshot(tab, localParams, frameOffset, sendToTabContent, getHudSnapshot);
@@ -851,6 +998,7 @@ export async function handleAction(action, params) {
 
     case "snapshot": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       pushActionLog("working", summarizeDomAction("snapshot", params));
       const res = await collectMultiFrameSnapshot(tab, params);
       recordDomCompletionLog("snapshot", params, res);
@@ -860,16 +1008,19 @@ export async function handleAction(action, params) {
 
     case "console": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       return handleConsoleTool(tab.id, params);
     }
 
     case "network": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       return handleNetworkTool(tab.id, params);
     }
 
     case "evaluate": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       await enforceProtectionGuard(tab, "evaluate", params);
       const { frameId } = normalizeFrameParams(params);
       return handleEvaluateTool(tab.id, frameId, params);
@@ -907,6 +1058,7 @@ export async function handleAction(action, params) {
           !stepParams.trusted
         ) {
           const tab = await resolveTab(stepParams.tabId);
+          enforceTabIsolation(tab);
           const chunk = [];
           while (i < steps.length) {
             const cur = steps[i];
@@ -1036,6 +1188,7 @@ export async function handleAction(action, params) {
     case "get_text":
     case "set_status": {
       const tab = await resolveTab(params.tabId);
+      enforceTabIsolation(tab);
       await enforceProtectionGuard(tab, action, params);
 
       const { frameId, localParams } = normalizeFrameParams(params);

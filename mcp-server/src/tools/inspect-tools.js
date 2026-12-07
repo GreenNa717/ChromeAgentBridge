@@ -14,20 +14,22 @@ import { errorResult, withToolErrorHandling } from "./registry.js";
 export function registerInspectTools(server, hub) {
   server.tool(
     "chrome_snapshot",
-    "Capture interactive elements (uid e1, e2... including open Shadow DOM), scrollable containers (uid s1, s2...), page metadata, and visible text excerpt from a Chrome tab.",
+    "Capture interactive elements (uid e1, e2... including open Shadow DOM), scrollable containers (uid s1, s2...), page metadata, and visible text excerpt from a Chrome tab. Use compact=true for a token-efficient accessibility-like tree.",
     {
       tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
       maxElements: z.number().int().min(10).max(500).optional().describe("Max interactive elements to return (default 180)"),
-      includeText: z.boolean().optional().describe("Include visible page text excerpt (default true)"),
+      includeText: z.boolean().optional().describe("Include visible page text excerpt (default true unless compact=true)"),
       viewportOnly: z.boolean().optional().describe("Only collect elements intersecting the current viewport to reduce token usage (default false)"),
+      compact: z.boolean().optional().describe("Return token-efficient semantic summary omitting pixel rects and empty metadata (default false)"),
     },
-    ({ tabId, maxElements, includeText, viewportOnly }) =>
+    ({ tabId, maxElements, includeText, viewportOnly, compact }) =>
       withToolErrorHandling(() =>
         hub.callExtension("snapshot", {
           tabId,
           maxElements: maxElements ?? 180,
-          includeText: includeText ?? true,
+          includeText: includeText ?? !(compact ?? false),
           viewportOnly: viewportOnly ?? false,
+          compact: compact ?? false,
         })
       )
   );

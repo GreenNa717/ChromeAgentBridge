@@ -1095,6 +1095,22 @@ export class DomActionExecutor {
       return { title: document.title, url: location.href, text };
     });
 
+    this.registerAction("search_text", (params) => {
+      const query = String(params.query || "");
+      if (!query) return { matched: false };
+      const bodyText = (document.body?.innerText || "").replace(/\s+/g, " ").trim();
+      const hay = params.caseSensitive ? bodyText : bodyText.toLowerCase();
+      const needle = params.caseSensitive ? query : query.toLowerCase();
+      const idx = hay.indexOf(needle);
+      if (idx === -1) return { matched: false };
+      const start = Math.max(0, idx - 60);
+      const end = Math.min(bodyText.length, idx + query.length + 100);
+      return {
+        matched: true,
+        snippet: bodyText.slice(start, end),
+      };
+    });
+
     this.registerAction("set_status", async (params) => {
       if (this.hud.lastHudState) {
         this.hud.renderState({

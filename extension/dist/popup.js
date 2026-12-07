@@ -18,10 +18,13 @@
       this.protectedDomainsInput = document.getElementById("protectedDomainsInput");
       this.guardToggleBtn = document.getElementById("guardToggleBtn");
       this.saveProtectionBtn = document.getElementById("saveProtectionBtn");
+      this.isolationToggleBtn = document.getElementById("isolationToggleBtn");
+      this.authTabBtn = document.getElementById("authTabBtn");
       this.dockButtons = Array.from(document.querySelectorAll("[data-dock]"));
       this.themeButtons = Array.from(document.querySelectorAll("[data-theme-choice]"));
       this.accentSwatches = Array.from(document.querySelectorAll("[data-accent]"));
       this.guardEnabled = true;
+      this.allowedTabsOnly = false;
       this.storageSyncTimer = null;
       this.bindEvents();
     }
@@ -87,6 +90,21 @@
       this.guardEnabled = state.guardSensitiveActions !== false;
       this.guardToggleBtn.textContent = this.guardEnabled ? "\u9AD8\u98CE\u9669\u786E\u8BA4\uFF1A\u5DF2\u5F00\u542F" : "\u9AD8\u98CE\u9669\u786E\u8BA4\uFF1A\u5DF2\u5173\u95ED";
       this.guardToggleBtn.className = this.guardEnabled ? "good" : "";
+      this.allowedTabsOnly = Boolean(state.allowedTabsOnly);
+      if (this.isolationToggleBtn) {
+        this.isolationToggleBtn.textContent = this.allowedTabsOnly ? "\u6807\u7B7E\u9875\u9694\u79BB\uFF1A\u5DF2\u5F00\u542F" : "\u6807\u7B7E\u9875\u9694\u79BB\uFF1A\u5DF2\u5173\u95ED";
+        this.isolationToggleBtn.className = this.allowedTabsOnly ? "good" : "";
+      }
+      if (this.authTabBtn) {
+        this.authTabBtn.disabled = !this.allowedTabsOnly;
+        chrome.tabs?.query({ active: true, lastFocusedWindow: true }, (tabs) => {
+          if (chrome.runtime.lastError || !tabs?.[0]) return;
+          const authorizedList = Array.isArray(state.authorizedTabIds) ? state.authorizedTabIds : [];
+          const isAuth = authorizedList.includes(tabs[0].id);
+          this.authTabBtn.textContent = !this.allowedTabsOnly ? "\u6388\u6743\u5F53\u524D\u9875" : isAuth ? "\u64A4\u9500\u5F53\u524D\u9875\u6388\u6743" : "\u6388\u6743\u5F53\u524D\u9875";
+          this.authTabBtn.className = this.allowedTabsOnly && !isAuth ? "primary" : "";
+        });
+      }
     }
     /**
      * 注册按钮点击与存储变化监听器
@@ -144,6 +162,24 @@
           }
         );
       });
+      if (this.isolationToggleBtn) {
+        this.isolationToggleBtn.addEventListener("click", () => {
+          this.sendMessage(
+            {
+              type: "popup_set_tab_isolation",
+              allowedTabsOnly: !this.allowedTabsOnly
+            },
+            (s) => this.render(s)
+          );
+        });
+      }
+      if (this.authTabBtn) {
+        this.authTabBtn.addEventListener("click", () => {
+          this.sendMessage({ type: "popup_toggle_active_tab_auth" }, (res) => {
+            if (res?.state) this.render(res.state);
+          });
+        });
+      }
       this.saveWsBtn.addEventListener("click", () => {
         chrome.runtime.sendMessage(
           { type: "popup_update_ws_url", wsUrl: this.wsUrlInput.value },

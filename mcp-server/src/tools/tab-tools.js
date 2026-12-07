@@ -1,7 +1,7 @@
 /**
  * 标签页生命周期管理 MCP 工具模块
- * 包含：chrome_list_tabs、chrome_open_tab、chrome_navigate、chrome_reload_tab、
- *      chrome_history、chrome_select_tab、chrome_close_tab。
+ * 包含：chrome_list_tabs、chrome_search_tabs、chrome_open_tab、chrome_navigate、
+ *      chrome_reload_tab、chrome_history、chrome_select_tab、chrome_close_tab。
  */
 
 import { z } from "zod";
@@ -18,6 +18,26 @@ export function registerTabTools(server, hub) {
     "List all open tabs in your desktop Chrome browser.",
     {},
     () => withToolErrorHandling(() => hub.callExtension("list_tabs"))
+  );
+
+  server.tool(
+    "chrome_search_tabs",
+    "Search across all open Chrome tabs by title, URL, and optionally visible page text content.",
+    {
+      query: z.string().min(1).describe("Keyword or substring to search for across open tabs"),
+      searchContent: z.boolean().optional().describe("Also search inside visible page text of injectable tabs (default false)"),
+      caseSensitive: z.boolean().optional().describe("Case-sensitive match (default false)"),
+      maxResults: z.number().int().min(1).max(50).optional().describe("Max matched tabs to return (default 15)"),
+    },
+    ({ query, searchContent, caseSensitive, maxResults }) =>
+      withToolErrorHandling(() =>
+        hub.callExtension("search_tabs", {
+          query,
+          searchContent: searchContent ?? false,
+          caseSensitive: caseSensitive ?? false,
+          maxResults: maxResults ?? 15,
+        })
+      )
   );
 
   server.tool(

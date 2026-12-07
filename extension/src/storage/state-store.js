@@ -43,10 +43,14 @@ export const runtimeState = {
   actionLog: [],
   protectedDomains: [],
   guardSensitiveActions: true,
+  allowedTabsOnly: false,
 };
 
 /** 已获用户手动点「继续」放行的 tabId -> hostname 映射，避免同一受保护站点重复弹窗死循环 */
 const approvedProtectedTabs = new Map();
+
+/** 在标签页隔离模式（allowedTabsOnly）下获准操控的标签页 ID 集合 */
+const authorizedTabIds = new Set();
 
 /** 防抖持久化定时器句柄 */
 let persistTimer = null;
@@ -177,6 +181,44 @@ export function isProtectedTabApproved(tabId, url) {
 }
 
 /**
+ * 将指定标签页加入 AI 授权控制白名单
+ * @param {number} tabId 标签页 ID
+ */
+export function authorizeTab(tabId) {
+  if (typeof tabId === "number") {
+    authorizedTabIds.add(tabId);
+  }
+}
+
+/**
+ * 从 AI 授权白名单中移除指定标签页
+ * @param {number} tabId 标签页 ID
+ */
+export function revokeTabAuthorization(tabId) {
+  if (typeof tabId === "number") {
+    authorizedTabIds.delete(tabId);
+  }
+}
+
+/**
+ * 判断标签页在隔离模式下是否已获 AI 操作授权
+ * @param {number} tabId 标签页 ID
+ * @returns {boolean} 未开启隔离模式时恒为 true
+ */
+export function isTabAuthorized(tabId) {
+  if (!runtimeState.allowedTabsOnly) return true;
+  return typeof tabId === "number" && authorizedTabIds.has(tabId);
+}
+
+/**
+ * 批量读取当前所有已授权标签页 ID 列表
+ * @returns {number[]} 标签页 ID 数组
+ */
+export function getAuthorizedTabIds() {
+  return Array.from(authorizedTabIds);
+}
+
+/**
  * 生成 `HH:MM:SS` 格式当前时间字符串
  * @returns {string} 时间文本
  */
@@ -219,6 +261,8 @@ export function getHudSnapshot() {
     actionLog: runtimeState.actionLog,
     protectedDomains: runtimeState.protectedDomains,
     guardSensitiveActions: runtimeState.guardSensitiveActions,
+    allowedTabsOnly: runtimeState.allowedTabsOnly,
+    authorizedTabIds: Array.from(authorizedTabIds),
   };
 }
 
@@ -282,6 +326,7 @@ export async function loadInitialState() {
     "lastControlledTabId",
     "protectedDomains",
     "guardSensitiveActions",
+    "allowedTabsOnly",
   ]);
   if (typeof stored.wsUrl === "string" && stored.wsUrl.trim()) {
     runtimeState.wsUrl = stored.wsUrl.trim();
@@ -315,6 +360,9 @@ export async function loadInitialState() {
   if (typeof stored.guardSensitiveActions === "boolean") {
     runtimeState.guardSensitiveActions = stored.guardSensitiveActions;
   }
+  if (typeof stored.allowedTabsOnly === "boolean") {
+    runtimeState.allowedTabsOnly = stored.allowedTabsOnly;
+  }
   await syncExtensionBadge();
 }
 
@@ -341,6 +389,8 @@ export async function persistAndBroadcastState() {
     actionLog: runtimeState.actionLog,
     protectedDomains: runtimeState.protectedDomains,
     guardSensitiveActions: runtimeState.guardSensitiveActions,
+    allowedTabsOnly: runtimeState.allowedTabsOnly,
+    authorizedTabIds: Array.from(authorizedTabIds),
   });
   await syncExtensionBadge();
   await broadcastHudToActiveTabs();

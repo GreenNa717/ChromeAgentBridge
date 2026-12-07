@@ -960,24 +960,74 @@
       return results;
     }
     /**
-     * 将 DOM 元素转换为标准快照输出条目
+     * 推断元素在无障碍语义视角下的紧凑角色名（供 `compact: true` 模式压缩输出）
+     * @param {Element} el DOM 元素
+     * @returns {string} 语义角色名
+     */
+    inferSemanticRole(el) {
+      const explicit = el.getAttribute("role");
+      if (explicit) return explicit;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "a") return "link";
+      if (tag === "button") return "button";
+      if (tag === "textarea") return "textbox";
+      if (tag === "select") return "combobox";
+      if (tag === "input") {
+        const t = (el.getAttribute("type") || "text").toLowerCase();
+        if (t === "checkbox" || t === "radio" || t === "button" || t === "submit" || t === "reset") {
+          return t;
+        }
+        if (t === "range") return "slider";
+        return "textbox";
+      }
+      if (el.isContentEditable) return "textbox";
+      return tag;
+    }
+    /**
+     * 将 DOM 元素转换为标准或紧凑语义快照输出条目
      * @param {Element} el 目标元素
      * @param {DOMRect} rect 边界矩形
      * @param {string} uid 输出 uid
-     * @param {Record<string, boolean>} [flags={}] 附加标记（draggable / dropTarget / clickable）
+     * @param {Record<string, boolean>} [flags={}] 附加标记（draggable / dropTarget / clickable / compact）
      * @returns {Record<string, any>}
      */
     buildElementItem(el, rect, uid, flags = {}) {
+      const ariaLabel = el.getAttribute("aria-label") || el.getAttribute("alt") || "";
+      const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+      const placeholder = el.getAttribute("placeholder") || "";
+      if (flags.compact) {
+        const compactItem = {
+          uid,
+          role: this.inferSemanticRole(el)
+        };
+        const name2 = (ariaLabel || text || placeholder || el.getAttribute("name") || "").slice(0, 80);
+        if (name2) compactItem.name = name2;
+        if ("value" in el && typeof el.value === "string" && el.value) {
+          compactItem.value = el.type === "password" ? "***" : el.value.slice(0, 60);
+        }
+        if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
+          compactItem.checked = Boolean(el.checked);
+        } else if (el.hasAttribute("aria-checked")) {
+          compactItem.checked = el.getAttribute("aria-checked") === "true";
+        }
+        if (el.hasAttribute("aria-expanded")) {
+          compactItem.expanded = el.getAttribute("aria-expanded") === "true";
+        }
+        if (el.hasAttribute("aria-selected")) {
+          compactItem.selected = el.getAttribute("aria-selected") === "true";
+        }
+        if (el.disabled) compactItem.disabled = true;
+        if (el.getRootNode() instanceof ShadowRoot) compactItem.inShadowDom = true;
+        return compactItem;
+      }
       const item = {
         uid,
         tag: el.tagName.toLowerCase(),
-        text: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80)
+        text
       };
       const role = el.getAttribute("role");
       if (role) item.role = role;
-      const ariaLabel = el.getAttribute("aria-label") || el.getAttribute("alt");
       if (ariaLabel) item.ariaLabel = ariaLabel.slice(0, 80);
-      const placeholder = el.getAttribute("placeholder");
       if (placeholder) item.placeholder = placeholder.slice(0, 60);
       const type = el.getAttribute("type");
       if (type) item.type = type;
@@ -1015,11 +1065,17 @@
       return item;
     }
     /**
-     * 采集当前页面/frame 完整交互快照（支持穿透开放 Shadow DOM 与可选视口裁剪）
-     * @param {{ maxElements?: number, includeText?: boolean, viewportOnly?: boolean, prefix?: string }} [options] 采集配置
+     * 采集当前页面/frame 完整交互快照（支持穿透开放 Shadow DOM、视口裁剪与精简无障碍语义输出）
+     * @param {{ maxElements?: number, includeText?: boolean, viewportOnly?: boolean, compact?: boolean, prefix?: string }} [options] 采集配置
      * @returns {Record<string, any>} 页面元数据、元素表、滚动容器表与文本摘要
      */
-    takeSnapshot({ maxElements = 180, includeText = true, viewportOnly = false, prefix = "" } = {}) {
+    takeSnapshot({
+      maxElements = 180,
+      includeText = true,
+      viewportOnly = false,
+      compact = false,
+      prefix = ""
+    } = {}) {
       this.uidRegistry.clear();
       const combinedSelector = `${STANDARD_INTERACTIVE_SELECTOR},[class*='drag']:not([class*='dragon']),${DROP_TARGET_SELECTOR}`;
       const candidates = querySelectorAllDeep(document, combinedSelector, this.overlayHost);
@@ -1042,9 +1098,10 @@
         this.uidRegistry.set(localUid, el);
         const item = this.buildElementItem(el, rect, `${prefix}${localUid}`, {
           draggable: el.getAttribute("draggable") === "true" || isGrabCursor,
-          dropTarget: isDropTarget
+          dropTarget: isDropTarget,
+          compact
         });
-        if (el.getRootNode() instanceof ShadowRoot) {
+        if (!compact && el.getRootNode() instanceof ShadowRoot) {
           item.inShadowDom = true;
         }
         elements.push(item);
@@ -1059,17 +1116,27 @@
         const localUid = `e${counter}`;
         this.uidRegistry.set(localUid, extra.el);
         const item = this.buildElementItem(extra.el, extra.rect, `${prefix}${localUid}`, {
-          clickable: true
+          clickable: true,
+          compact
         });
-        if (extra.el.getRootNode() instanceof ShadowRoot) {
+        if (!compact && extra.el.getRootNode() instanceof ShadowRoot) {
           item.inShadowDom = true;
         }
         elements.push(item);
       }
-      const scrollableContainers = this.findScrollableContainers(12, prefix);
+      const rawScrollables = this.findScrollableContainers(12, prefix);
+      const scrollableContainers = compact ? rawScrollables.map(({ uid, tag, id, scrollTop, scrollHeight, clientHeight }) => ({
+        uid,
+        tag,
+        id,
+        scrollTop,
+        scrollHeight,
+        clientHeight
+      })) : rawScrollables;
       const result = {
         title: document.title,
         url: location.href,
+        compact: Boolean(compact),
         viewport: {
           width: window.innerWidth,
           height: window.innerHeight,
@@ -1980,6 +2047,21 @@
         const maxLength = params.maxLength ?? 12e3;
         const text = (target.innerText || target.textContent || "").trim().slice(0, maxLength);
         return { title: document.title, url: location.href, text };
+      });
+      this.registerAction("search_text", (params) => {
+        const query = String(params.query || "");
+        if (!query) return { matched: false };
+        const bodyText = (document.body?.innerText || "").replace(/\s+/g, " ").trim();
+        const hay = params.caseSensitive ? bodyText : bodyText.toLowerCase();
+        const needle = params.caseSensitive ? query : query.toLowerCase();
+        const idx = hay.indexOf(needle);
+        if (idx === -1) return { matched: false };
+        const start = Math.max(0, idx - 60);
+        const end = Math.min(bodyText.length, idx + query.length + 100);
+        return {
+          matched: true,
+          snippet: bodyText.slice(start, end)
+        };
       });
       this.registerAction("set_status", async (params) => {
         if (this.hud.lastHudState) {

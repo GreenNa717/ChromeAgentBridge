@@ -791,6 +791,24 @@ function registerTabTools(server, hub) {
     () => withToolErrorHandling(() => hub.callExtension("list_tabs"))
   );
   server.tool(
+    "chrome_search_tabs",
+    "Search across all open Chrome tabs by title, URL, and optionally visible page text content.",
+    {
+      query: z2.string().min(1).describe("Keyword or substring to search for across open tabs"),
+      searchContent: z2.boolean().optional().describe("Also search inside visible page text of injectable tabs (default false)"),
+      caseSensitive: z2.boolean().optional().describe("Case-sensitive match (default false)"),
+      maxResults: z2.number().int().min(1).max(50).optional().describe("Max matched tabs to return (default 15)")
+    },
+    ({ query, searchContent, caseSensitive, maxResults }) => withToolErrorHandling(
+      () => hub.callExtension("search_tabs", {
+        query,
+        searchContent: searchContent ?? false,
+        caseSensitive: caseSensitive ?? false,
+        maxResults: maxResults ?? 15
+      })
+    )
+  );
+  server.tool(
     "chrome_open_tab",
     "Open a new tab in your desktop Chrome browser, load the URL, and wait for initial load.",
     {
@@ -853,19 +871,21 @@ import { z as z3 } from "zod";
 function registerInspectTools(server, hub) {
   server.tool(
     "chrome_snapshot",
-    "Capture interactive elements (uid e1, e2... including open Shadow DOM), scrollable containers (uid s1, s2...), page metadata, and visible text excerpt from a Chrome tab.",
+    "Capture interactive elements (uid e1, e2... including open Shadow DOM), scrollable containers (uid s1, s2...), page metadata, and visible text excerpt from a Chrome tab. Use compact=true for a token-efficient accessibility-like tree.",
     {
       tabId: z3.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
       maxElements: z3.number().int().min(10).max(500).optional().describe("Max interactive elements to return (default 180)"),
-      includeText: z3.boolean().optional().describe("Include visible page text excerpt (default true)"),
-      viewportOnly: z3.boolean().optional().describe("Only collect elements intersecting the current viewport to reduce token usage (default false)")
+      includeText: z3.boolean().optional().describe("Include visible page text excerpt (default true unless compact=true)"),
+      viewportOnly: z3.boolean().optional().describe("Only collect elements intersecting the current viewport to reduce token usage (default false)"),
+      compact: z3.boolean().optional().describe("Return token-efficient semantic summary omitting pixel rects and empty metadata (default false)")
     },
-    ({ tabId, maxElements, includeText, viewportOnly }) => withToolErrorHandling(
+    ({ tabId, maxElements, includeText, viewportOnly, compact }) => withToolErrorHandling(
       () => hub.callExtension("snapshot", {
         tabId,
         maxElements: maxElements ?? 180,
-        includeText: includeText ?? true,
-        viewportOnly: viewportOnly ?? false
+        includeText: includeText ?? !(compact ?? false),
+        viewportOnly: viewportOnly ?? false,
+        compact: compact ?? false
       })
     )
   );

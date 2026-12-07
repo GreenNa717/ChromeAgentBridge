@@ -15,6 +15,9 @@ import {
   parseDomainRules,
   approveCurrentTabAfterResume,
   clearApprovedProtectedTabs,
+  authorizeTab,
+  revokeTabAuthorization,
+  isTabAuthorized,
 } from "../storage/state-store.js";
 import { initDebuggerLifecycleListeners } from "./cdp-input.js";
 import { BridgeWsClient } from "./ws-client.js";
@@ -23,6 +26,7 @@ import {
   initTabTrackingListeners,
   resolveTab,
   sendToTabContent,
+  assignTabToBridgeGroup,
 } from "./action-router.js";
 
 /** 全局 WebSocket 客户端实例 */
@@ -108,6 +112,45 @@ const MESSAGE_HANDLERS = {
       runtimeState.guardSensitiveActions = msg.guardSensitiveActions;
     }
     persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+    return true;
+  },
+
+  /** 切换标签页白名单隔离模式（开启后仅控 AI 新建或用户显式授权的标签页） */
+  popup_set_tab_isolation(msg, sendResponse) {
+    runtimeState.allowedTabsOnly = Boolean(msg.allowedTabsOnly);
+    pushActionLog(
+      "idle",
+      runtimeState.allowedTabsOnly ? "已开启标签页隔离（仅控已授权页）" : "已关闭标签页隔离"
+    );
+    persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+    return true;
+  },
+
+  /** 授权或撤销当前活跃标签页的 AI 控制权限，并归入 ChromeBridge 分组 */
+  popup_toggle_active_tab_auth(_msg, sendResponse) {
+    (async () => {
+      try {
+        const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        const tab = activeTabs[0] || (await resolveTab());
+        if (tab?.id) {
+          const already = isTabAuthorized(tab.id);
+          if (already && runtimeState.allowedTabsOnly) {
+            revokeTabAuthorization(tab.id);
+            pushActionLog("idle", `已取消标签页 #${tab.id} 的 AI 授权`);
+          } else {
+            authorizeTab(tab.id);
+            if (runtimeState.allowedTabsOnly) {
+              await assignTabToBridgeGroup(tab.id);
+            }
+            pushActionLog("idle", `已授权 AI 操控标签页: ${tab.title || tab.id}`);
+          }
+          await persistAndBroadcastState();
+        }
+        sendResponse({ ok: true, state: getHudSnapshot(), activeTabId: tab?.id ?? null });
+      } catch (err) {
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    })();
     return true;
   },
 
