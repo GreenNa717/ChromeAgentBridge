@@ -98,6 +98,11 @@ export class BridgeHubManager {
     });
 
     httpServer.on("upgrade", (req, socket, head) => {
+      if (!this.isAllowedUpgradeOrigin(req)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit("connection", ws, req);
       });
@@ -217,6 +222,37 @@ export class BridgeHubManager {
   }
 
   /**
+   * 校验 WebSocket 握手请求来源，防止任意网页通过本地回环地址劫持扩展或 Peer 通道
+   * @param {http.IncomingMessage} req HTTP 升级请求
+   * @returns {boolean} 是否允许握手
+   */
+  isAllowedUpgradeOrigin(req) {
+    const reqUrl = new URL(req.url || "/", `http://${this.config.host}:${this.config.port}`);
+    const role = reqUrl.searchParams.get("role");
+    const origin = String(req.headers.origin || "").trim();
+
+    if (role === "mcp-peer") {
+      // Peer 端为本机 Node.js 进程，不应携带浏览器网页 Origin
+      return origin === "";
+    }
+
+    // Chrome 扩展连接允许 chrome-extension:// 来源（或本地非浏览器调试客户端无 Origin）
+    if (!origin) return true;
+    return origin.startsWith("chrome-extension://");
+  }
+
+  /**
+   * 校验本机 HTTP 请求是否来自浏览器网页跨站调用（拦截网页 CSRF）
+   * @param {http.IncomingMessage} req HTTP 请求
+   * @returns {boolean} 是否允许处理
+   */
+  isAllowedHttpRequest(req) {
+    const origin = String(req.headers.origin || "").trim();
+    if (!origin) return true;
+    return origin.startsWith("chrome-extension://");
+  }
+
+  /**
    * 统一输出 JSON 格式 HTTP 响应
    * @param {http.ServerResponse} res 响应对象
    * @param {number} statusCode HTTP 状态码
@@ -233,6 +269,11 @@ export class BridgeHubManager {
    * @param {http.ServerResponse} res 响应对象
    */
   async handleHttpRequest(req, res) {
+    if (!this.isAllowedHttpRequest(req)) {
+      this.sendJson(res, 403, { ok: false, error: "Forbidden origin" });
+      return;
+    }
+
     const reqUrl = new URL(req.url || "/", `http://${this.config.host}:${this.config.port}`);
     const extensionConnected = Boolean(
       this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN

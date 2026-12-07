@@ -1,6 +1,7 @@
 /**
  * 标签页生命周期管理 MCP 工具模块
- * 包含：chrome_list_tabs、chrome_open_tab、chrome_navigate、chrome_select_tab、chrome_close_tab。
+ * 包含：chrome_list_tabs、chrome_open_tab、chrome_navigate、chrome_reload_tab、
+ *      chrome_history、chrome_select_tab、chrome_close_tab。
  */
 
 import { z } from "zod";
@@ -59,5 +60,29 @@ export function registerTabTools(server, hub) {
       tabId: z.number().int().describe("Chrome tab ID to close"),
     },
     ({ tabId }) => withToolErrorHandling(() => hub.callExtension("close_tab", { tabId }))
+  );
+
+  server.tool(
+    "chrome_reload_tab",
+    "Reload an existing Chrome tab (or the current active tab) and wait for page load.",
+    {
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
+      bypassCache: z.boolean().optional().describe("Hard reload ignoring browser cache (default false)"),
+    },
+    ({ tabId, bypassCache }) =>
+      withToolErrorHandling(() =>
+        hub.callExtension("reload_tab", { tabId, bypassCache: bypassCache ?? false }, 35000)
+      )
+  );
+
+  server.tool(
+    "chrome_history",
+    "Navigate backward or forward in the Chrome tab's browsing history.",
+    {
+      direction: z.enum(["back", "forward"]).describe("History direction: back or forward"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
+    },
+    ({ direction, tabId }) =>
+      withToolErrorHandling(() => hub.callExtension("history", { direction, tabId }, 35000))
   );
 }

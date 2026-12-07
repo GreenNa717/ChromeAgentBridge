@@ -13,7 +13,7 @@ export const DEFAULT_WS_URL = "ws://127.0.0.1:18923";
 export const MAX_ACTION_LOGS = 15;
 
 /** 触发高风险保护的关键词列表（支付、转账、账号注销或永久删除） */
-const HIGH_RISK_KEYWORDS = [
+export const HIGH_RISK_KEYWORDS = [
   "立即支付",
   "确认付款",
   "支付订单",
@@ -111,20 +111,33 @@ export function findMatchedProtectedDomain(url) {
 }
 
 /**
- * 判断某次动作目标是否属于高风险支付或不可逆操作
- * @param {string} action 动作名
- * @param {Record<string, any>} params 动作参数
+ * 检测文本中是否包含高风险不可逆操作关键词
+ * @param {string} rawText 待检测文本
  * @returns {string | null} 命中的风险关键词，未命中返回 null
  */
-export function findSensitiveActionKeyword(action, params) {
+export function findSensitiveTextKeyword(rawText) {
   if (!runtimeState.guardSensitiveActions) return null;
-  if (action !== "click" && action !== "double_click" && action !== "press_key") return null;
-  const hay = `${params?.label || ""} ${params?.selector || ""}`.toLowerCase();
+  const hay = String(rawText || "").toLowerCase();
   if (!hay.trim()) return null;
   for (const kw of HIGH_RISK_KEYWORDS) {
     if (hay.includes(kw)) return kw;
   }
   return null;
+}
+
+/**
+ * 判断某次动作目标是否属于高风险支付或不可逆操作
+ * @param {string} action 动作名
+ * @param {Record<string, any>} params 动作参数
+ * @param {string} [resolvedText=""] 已解析到的元素文本或标签（如 uid 缓存文本）
+ * @returns {string | null} 命中的风险关键词，未命中返回 null
+ */
+export function findSensitiveActionKeyword(action, params, resolvedText = "") {
+  if (!runtimeState.guardSensitiveActions) return null;
+  if (action !== "click" && action !== "double_click" && action !== "press_key") return null;
+  return findSensitiveTextKeyword(
+    `${params?.label || ""} ${params?.selector || ""} ${resolvedText || ""}`
+  );
 }
 
 /**

@@ -1,7 +1,7 @@
 /**
  * 页面交互与批处理类 MCP 工具模块
- * 包含：chrome_click、chrome_double_click、chrome_drag、chrome_fill、
- *      chrome_select_option、chrome_press_key、chrome_scroll、chrome_wait、chrome_batch。
+ * 包含：chrome_click、chrome_double_click、chrome_hover、chrome_drag、chrome_fill、
+ *      chrome_set_input_files、chrome_select_option、chrome_press_key、chrome_scroll、chrome_wait、chrome_batch。
  */
 
 import { z } from "zod";
@@ -72,6 +72,28 @@ export function registerActionTools(server, hub) {
       withToolErrorHandling(async () => {
         assertClickTargetProvided(params);
         return hub.callExtension("double_click", { ...params, doubleClick: true, clickCount: 2 });
+      })
+  );
+
+  server.tool(
+    "chrome_hover",
+    "Move the virtual cursor over an element or (x, y) viewport coordinates and dispatch hover events (pointerover/mouseover/pointerenter/mousemove) to reveal dropdowns or tooltips.",
+    {
+      uid: z.string().optional().describe("Element uid from chrome_snapshot"),
+      selector: z.string().optional().describe("CSS selector fallback"),
+      frameId: z.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
+      x: z.number().optional().describe("Viewport X coordinate"),
+      y: z.number().optional().describe("Viewport Y coordinate"),
+      offsetX: z.number().optional().describe("Horizontal offset from element center"),
+      offsetY: z.number().optional().describe("Vertical offset from element center"),
+      trusted: z.boolean().optional().describe("Use chrome.debugger CDP Input.dispatchMouseEvent mouseMoved for isTrusted=true"),
+      tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z.string().optional().describe("Optional short description shown in the on-page HUD"),
+    },
+    (params) =>
+      withToolErrorHandling(async () => {
+        assertClickTargetProvided(params);
+        return hub.callExtension("hover", params);
       })
   );
 
@@ -221,32 +243,42 @@ export function registerActionTools(server, hub) {
 
   server.tool(
     "chrome_wait",
-    "Wait for text or a CSS selector to appear on the page, or wait a fixed duration.",
+    "Wait for text, a CSS selector, or URL substring to appear (or disappear when hidden=true), or wait a fixed duration.",
     {
-      text: z.string().optional().describe("Wait until visible page text includes this substring"),
-      selector: z.string().optional().describe("Wait until this CSS selector exists in the DOM"),
+      text: z.string().optional().describe("Wait until visible page text includes (or lacks when hidden=true) this substring"),
+      selector: z.string().optional().describe("Wait until this CSS selector exists (or disappears when hidden=true) in the DOM"),
+      urlIncludes: z.string().optional().describe("Wait until location.href includes this substring"),
+      hidden: z.boolean().optional().describe("When true, wait until the specified selector or text is no longer present (default false)"),
       frameId: z.number().int().optional().describe("Optional iframe frameId when waiting inside an iframe"),
-      ms: z.number().int().min(100).max(30000).optional().describe("Timeout or fixed sleep in milliseconds (default 8000 if text/selector given, else 1000)"),
+      ms: z.number().int().min(100).max(30000).optional().describe("Timeout or fixed sleep in milliseconds (default 8000 if condition given, else 1000)"),
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
     },
-    ({ text, selector, frameId, ms, tabId }) =>
+    ({ text, selector, urlIncludes, hidden, frameId, ms, tabId }) =>
       withToolErrorHandling(() => {
-        const timeoutMs = ms ?? (text || selector ? 8000 : 1000);
-        return hub.callExtension("wait", { text, selector, frameId, ms: timeoutMs, tabId }, timeoutMs + 5000);
+        const hasCondition = Boolean(text || selector || urlIncludes);
+        const timeoutMs = ms ?? (hasCondition ? 8000 : 1000);
+        return hub.callExtension(
+          "wait",
+          { text, selector, urlIncludes, hidden: hidden ?? false, frameId, ms: timeoutMs, tabId },
+          timeoutMs + 5000
+        );
       })
   );
 
   server.tool(
     "chrome_batch",
-    "Execute a sequence of browser actions (click, double_click, drag, fill, set_input_files, dialog, press_key, scroll, wait, navigate, snapshot, set_status) in a single MCP round-trip to minimize latency.",
+    "Execute a sequence of browser actions (click, double_click, hover, drag, fill, set_input_files, dialog, press_key, scroll, wait, navigate, reload_tab, history, snapshot, evaluate, set_status) in a single MCP round-trip to minimize latency.",
     {
       actions: z
         .array(
           z.object({
             action: z.enum([
               "navigate",
+              "reload_tab",
+              "history",
               "click",
               "double_click",
+              "hover",
               "drag",
               "fill",
               "set_input_files",
@@ -257,6 +289,7 @@ export function registerActionTools(server, hub) {
               "wait",
               "snapshot",
               "get_text",
+              "evaluate",
               "set_status",
             ]),
             params: z.record(z.any()).optional(),

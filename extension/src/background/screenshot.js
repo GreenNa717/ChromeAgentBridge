@@ -5,6 +5,8 @@
  * 使用 `OffscreenCanvas` 裁剪目标区域（兼容跨 iframe 偏移）与高倍清晰放大输出。
  */
 
+import { captureCdpFullPageScreenshot } from "./cdp-input.js";
+
 /**
  * 将二进制 ArrayBuffer 高效转换为 Base64 字符串
  * @param {ArrayBuffer} buffer 图像二进制缓冲区
@@ -84,6 +86,7 @@ export async function captureTabScreenshot(tab, params, frameOffset, sendToTab, 
   }
 
   const hasClip = Boolean(params.uid || params.selector || params.clip);
+  const isFullPage = Boolean(params.fullPage) && !hasClip;
   const format = params.format || (hasClip ? "png" : "jpeg");
   const quality = params.quality ?? 85;
   const scale = params.scale ?? (hasClip ? 2 : 1);
@@ -115,7 +118,7 @@ export async function captureTabScreenshot(tab, params, frameOffset, sendToTab, 
     };
   }
 
-  const shouldHideOverlay = params.hideOverlay ?? hasClip;
+  const shouldHideOverlay = params.hideOverlay ?? (hasClip || isFullPage);
   if (shouldHideOverlay) {
     await sendToTab(
       tab.id,
@@ -127,6 +130,38 @@ export async function captureTabScreenshot(tab, params, frameOffset, sendToTab, 
       true,
       0
     ).catch(() => {});
+  }
+
+  if (isFullPage) {
+    try {
+      const fullRes = await captureCdpFullPageScreenshot(tab.id, {
+        format,
+        quality,
+        autoDetach: params.autoDetach,
+      });
+      return {
+        tabId: tab.id,
+        title: tab.title,
+        url: tab.url,
+        cropped: false,
+        fullPage: true,
+        mimeType: fullRes.mimeType,
+        base64: fullRes.base64,
+      };
+    } finally {
+      if (shouldHideOverlay) {
+        sendToTab(
+          tab.id,
+          {
+            type: "dom_action",
+            action: "set_overlay_hidden",
+            params: { hidden: false },
+          },
+          false,
+          0
+        ).catch(() => {});
+      }
+    }
   }
 
   let rawDataUrl;

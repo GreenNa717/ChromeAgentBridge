@@ -15,6 +15,7 @@ import { registerStatusTools } from "./tools/status-tools.js";
 import { registerTabTools } from "./tools/tab-tools.js";
 import { registerInspectTools } from "./tools/inspect-tools.js";
 import { registerActionTools } from "./tools/action-tools.js";
+import { registerDebugTools } from "./tools/debug-tools.js";
 
 /**
  * 解析命令行参数判断是否运行于纯守护模式
@@ -56,6 +57,7 @@ async function main() {
     registerTabTools,
     registerInspectTools,
     registerActionTools,
+    registerDebugTools,
   ]);
 
   const transport = new StdioServerTransport();

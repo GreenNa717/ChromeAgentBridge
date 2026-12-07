@@ -19,6 +19,8 @@ namespace ChromeAgentBridgeTray
         public bool AutoStartDaemon { get; set; }
         /// <summary>是否已注册过开始菜单快捷方式</summary>
         public bool ShortcutRegistered { get; set; }
+        /// <summary>可选自定义 node.exe 路径（留空则自动探测系统安装位置）</summary>
+        public string NodePath { get; set; }
 
         /// <summary>
         /// 构造默认配置
@@ -29,6 +31,7 @@ namespace ChromeAgentBridgeTray
             Theme = "dark";
             AutoStartDaemon = true;
             ShortcutRegistered = false;
+            NodePath = string.Empty;
         }
     }
 
@@ -81,6 +84,10 @@ namespace ChromeAgentBridgeTray
                 if (map.TryGetValue("ShortcutRegistered", out val) && val is bool)
                 {
                     cfg.ShortcutRegistered = (bool)val;
+                }
+                if (map.TryGetValue("NodePath", out val) && val != null)
+                {
+                    cfg.NodePath = val.ToString().Trim();
                 }
             }
             catch

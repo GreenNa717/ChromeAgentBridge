@@ -28,6 +28,7 @@ namespace ChromeAgentBridgeTray
         private Icon _iconRunning;
         private Icon _iconOffline;
         private int _lastIconState = -1;
+        private int _trayUpdatingFlag;
 
         /// <summary>
         /// 初始化托盘图标、守护服务及主界面
@@ -38,7 +39,7 @@ namespace ChromeAgentBridgeTray
         {
             _activateEvent = activateEvent;
             _config = AppConfigStore.Load();
-            _manager = new BridgeProcessManager(Application.ExecutablePath);
+            _manager = new BridgeProcessManager(Application.ExecutablePath, _config.NodePath);
 
             if (!_config.ShortcutRegistered || !ShortcutHelper.IsShortcutRegistered())
             {
@@ -228,11 +229,50 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 依据当前本地 `/status` 结果更新托盘图标、暂停勾选和悬停提示
+        /// 在后台线程异步查询本地 `/status`，并回到 UI 线程更新托盘图标、暂停勾选和悬停提示
         /// </summary>
         private void UpdateTrayIconStatus()
         {
-            BridgeHealthStatus status = _manager.QueryFullStatus(_config.Port);
+            if (Interlocked.CompareExchange(ref _trayUpdatingFlag, 1, 0) != 0)
+            {
+                return;
+            }
+
+            int port = _config.Port;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                BridgeHealthStatus status = null;
+                try
+                {
+                    status = _manager.QueryFullStatus(port);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _trayUpdatingFlag, 0);
+                }
+
+                if (status == null || _mainForm.IsDisposed) return;
+                try
+                {
+                    if (_mainForm.IsHandleCreated)
+                    {
+                        _mainForm.BeginInvoke(new Action<BridgeHealthStatus>(ApplyTrayStatus), status);
+                    }
+                }
+                catch
+                {
+                    // 忽略程序退出阶段的异步派发异常
+                }
+            });
+        }
+
+        /// <summary>
+        /// 将后台查询结果应用到系统托盘图标与右键菜单状态
+        /// </summary>
+        /// <param name="status">服务状态快照</param>
+        private void ApplyTrayStatus(BridgeHealthStatus status)
+        {
+            if (_mainForm.IsDisposed) return;
             UpdateAutoStartMenuCheck();
 
             int nextState;

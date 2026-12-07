@@ -85,6 +85,11 @@ var BridgeHubManager = class {
       perMessageDeflate: false
     });
     httpServer.on("upgrade", (req, socket, head) => {
+      if (!this.isAllowedUpgradeOrigin(req)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit("connection", ws, req);
       });
@@ -190,6 +195,31 @@ var BridgeHubManager = class {
     });
   }
   /**
+   * 校验 WebSocket 握手请求来源，防止任意网页通过本地回环地址劫持扩展或 Peer 通道
+   * @param {http.IncomingMessage} req HTTP 升级请求
+   * @returns {boolean} 是否允许握手
+   */
+  isAllowedUpgradeOrigin(req) {
+    const reqUrl = new URL(req.url || "/", `http://${this.config.host}:${this.config.port}`);
+    const role = reqUrl.searchParams.get("role");
+    const origin = String(req.headers.origin || "").trim();
+    if (role === "mcp-peer") {
+      return origin === "";
+    }
+    if (!origin) return true;
+    return origin.startsWith("chrome-extension://");
+  }
+  /**
+   * 校验本机 HTTP 请求是否来自浏览器网页跨站调用（拦截网页 CSRF）
+   * @param {http.IncomingMessage} req HTTP 请求
+   * @returns {boolean} 是否允许处理
+   */
+  isAllowedHttpRequest(req) {
+    const origin = String(req.headers.origin || "").trim();
+    if (!origin) return true;
+    return origin.startsWith("chrome-extension://");
+  }
+  /**
    * 统一输出 JSON 格式 HTTP 响应
    * @param {http.ServerResponse} res 响应对象
    * @param {number} statusCode HTTP 状态码
@@ -205,6 +235,10 @@ var BridgeHubManager = class {
    * @param {http.ServerResponse} res 响应对象
    */
   async handleHttpRequest(req, res) {
+    if (!this.isAllowedHttpRequest(req)) {
+      this.sendJson(res, 403, { ok: false, error: "Forbidden origin" });
+      return;
+    }
     const reqUrl = new URL(req.url || "/", `http://${this.config.host}:${this.config.port}`);
     const extensionConnected = Boolean(
       this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN
@@ -746,6 +780,26 @@ function registerTabTools(server, hub) {
     },
     ({ tabId }) => withToolErrorHandling(() => hub.callExtension("close_tab", { tabId }))
   );
+  server.tool(
+    "chrome_reload_tab",
+    "Reload an existing Chrome tab (or the current active tab) and wait for page load.",
+    {
+      tabId: z2.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
+      bypassCache: z2.boolean().optional().describe("Hard reload ignoring browser cache (default false)")
+    },
+    ({ tabId, bypassCache }) => withToolErrorHandling(
+      () => hub.callExtension("reload_tab", { tabId, bypassCache: bypassCache ?? false }, 35e3)
+    )
+  );
+  server.tool(
+    "chrome_history",
+    "Navigate backward or forward in the Chrome tab's browsing history.",
+    {
+      direction: z2.enum(["back", "forward"]).describe("History direction: back or forward"),
+      tabId: z2.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab")
+    },
+    ({ direction, tabId }) => withToolErrorHandling(() => hub.callExtension("history", { direction, tabId }, 35e3))
+  );
 }
 
 // mcp-server/src/tools/inspect-tools.js
@@ -753,17 +807,19 @@ import { z as z3 } from "zod";
 function registerInspectTools(server, hub) {
   server.tool(
     "chrome_snapshot",
-    "Capture interactive elements (uid e1, e2...), scrollable containers (uid s1, s2...), page metadata, and visible text excerpt from a Chrome tab.",
+    "Capture interactive elements (uid e1, e2... including open Shadow DOM), scrollable containers (uid s1, s2...), page metadata, and visible text excerpt from a Chrome tab.",
     {
       tabId: z3.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
       maxElements: z3.number().int().min(10).max(500).optional().describe("Max interactive elements to return (default 180)"),
-      includeText: z3.boolean().optional().describe("Include visible page text excerpt (default true)")
+      includeText: z3.boolean().optional().describe("Include visible page text excerpt (default true)"),
+      viewportOnly: z3.boolean().optional().describe("Only collect elements intersecting the current viewport to reduce token usage (default false)")
     },
-    ({ tabId, maxElements, includeText }) => withToolErrorHandling(
+    ({ tabId, maxElements, includeText, viewportOnly }) => withToolErrorHandling(
       () => hub.callExtension("snapshot", {
         tabId,
         maxElements: maxElements ?? 180,
-        includeText: includeText ?? true
+        includeText: includeText ?? true,
+        viewportOnly: viewportOnly ?? false
       })
     )
   );
@@ -787,7 +843,7 @@ function registerInspectTools(server, hub) {
   );
   server.tool(
     "chrome_screenshot",
-    "Capture a visible screenshot of the Chrome tab, optionally cropped to a uid, CSS selector, or clip box and upscaled for tiny text.",
+    "Capture a visible screenshot or full-page screenshot of the Chrome tab, optionally cropped to a uid, CSS selector, or clip box and upscaled for tiny text.",
     {
       tabId: z3.number().int().optional().describe("Optional Chrome tab ID"),
       uid: z3.string().optional().describe("Crop screenshot to this element uid"),
@@ -803,11 +859,13 @@ function registerInspectTools(server, hub) {
       scale: z3.number().min(1).max(4).optional().describe("Upscale factor for cropped region (default 2 when cropping, 1 for full viewport)"),
       format: z3.enum(["jpeg", "png"]).optional().describe("Image format (default png when cropping, jpeg for full viewport)"),
       quality: z3.number().int().min(20).max(100).optional().describe("JPEG quality 20-100 (default 85)"),
-      hideOverlay: z3.boolean().optional().describe("Temporarily hide the HUD overlay during capture (default true when cropping)")
+      hideOverlay: z3.boolean().optional().describe("Temporarily hide the HUD overlay during capture (default true when cropping or fullPage)"),
+      fullPage: z3.boolean().optional().describe("Capture the entire scrollable page via CDP Page.captureScreenshot (ignored if uid/selector/clip is provided)"),
+      autoDetach: z3.boolean().optional().describe("Automatically detach temporary CDP debugger after fullPage screenshot (default true)")
     },
     async (params) => {
       try {
-        const res = await hub.callExtension("screenshot", params);
+        const res = await hub.callExtension("screenshot", params, params.fullPage ? 35e3 : void 0);
         return {
           content: [
             {
@@ -822,6 +880,7 @@ function registerInspectTools(server, hub) {
                 title: res.title,
                 url: res.url,
                 cropped: res.cropped,
+                fullPage: Boolean(res.fullPage),
                 clip: res.clip,
                 scale: res.scale,
                 width: res.width,
@@ -889,6 +948,26 @@ function registerActionTools(server, hub) {
     (params) => withToolErrorHandling(async () => {
       assertClickTargetProvided(params);
       return hub.callExtension("double_click", { ...params, doubleClick: true, clickCount: 2 });
+    })
+  );
+  server.tool(
+    "chrome_hover",
+    "Move the virtual cursor over an element or (x, y) viewport coordinates and dispatch hover events (pointerover/mouseover/pointerenter/mousemove) to reveal dropdowns or tooltips.",
+    {
+      uid: z4.string().optional().describe("Element uid from chrome_snapshot"),
+      selector: z4.string().optional().describe("CSS selector fallback"),
+      frameId: z4.number().int().optional().describe("Optional iframe frameId when using CSS selector"),
+      x: z4.number().optional().describe("Viewport X coordinate"),
+      y: z4.number().optional().describe("Viewport Y coordinate"),
+      offsetX: z4.number().optional().describe("Horizontal offset from element center"),
+      offsetY: z4.number().optional().describe("Vertical offset from element center"),
+      trusted: z4.boolean().optional().describe("Use chrome.debugger CDP Input.dispatchMouseEvent mouseMoved for isTrusted=true"),
+      tabId: z4.number().int().optional().describe("Optional Chrome tab ID"),
+      label: z4.string().optional().describe("Optional short description shown in the on-page HUD")
+    },
+    (params) => withToolErrorHandling(async () => {
+      assertClickTargetProvided(params);
+      return hub.callExtension("hover", params);
     })
   );
   server.tool(
@@ -1026,29 +1105,39 @@ function registerActionTools(server, hub) {
   );
   server.tool(
     "chrome_wait",
-    "Wait for text or a CSS selector to appear on the page, or wait a fixed duration.",
+    "Wait for text, a CSS selector, or URL substring to appear (or disappear when hidden=true), or wait a fixed duration.",
     {
-      text: z4.string().optional().describe("Wait until visible page text includes this substring"),
-      selector: z4.string().optional().describe("Wait until this CSS selector exists in the DOM"),
+      text: z4.string().optional().describe("Wait until visible page text includes (or lacks when hidden=true) this substring"),
+      selector: z4.string().optional().describe("Wait until this CSS selector exists (or disappears when hidden=true) in the DOM"),
+      urlIncludes: z4.string().optional().describe("Wait until location.href includes this substring"),
+      hidden: z4.boolean().optional().describe("When true, wait until the specified selector or text is no longer present (default false)"),
       frameId: z4.number().int().optional().describe("Optional iframe frameId when waiting inside an iframe"),
-      ms: z4.number().int().min(100).max(3e4).optional().describe("Timeout or fixed sleep in milliseconds (default 8000 if text/selector given, else 1000)"),
+      ms: z4.number().int().min(100).max(3e4).optional().describe("Timeout or fixed sleep in milliseconds (default 8000 if condition given, else 1000)"),
       tabId: z4.number().int().optional().describe("Optional Chrome tab ID")
     },
-    ({ text, selector, frameId, ms, tabId }) => withToolErrorHandling(() => {
-      const timeoutMs = ms ?? (text || selector ? 8e3 : 1e3);
-      return hub.callExtension("wait", { text, selector, frameId, ms: timeoutMs, tabId }, timeoutMs + 5e3);
+    ({ text, selector, urlIncludes, hidden, frameId, ms, tabId }) => withToolErrorHandling(() => {
+      const hasCondition = Boolean(text || selector || urlIncludes);
+      const timeoutMs = ms ?? (hasCondition ? 8e3 : 1e3);
+      return hub.callExtension(
+        "wait",
+        { text, selector, urlIncludes, hidden: hidden ?? false, frameId, ms: timeoutMs, tabId },
+        timeoutMs + 5e3
+      );
     })
   );
   server.tool(
     "chrome_batch",
-    "Execute a sequence of browser actions (click, double_click, drag, fill, set_input_files, dialog, press_key, scroll, wait, navigate, snapshot, set_status) in a single MCP round-trip to minimize latency.",
+    "Execute a sequence of browser actions (click, double_click, hover, drag, fill, set_input_files, dialog, press_key, scroll, wait, navigate, reload_tab, history, snapshot, evaluate, set_status) in a single MCP round-trip to minimize latency.",
     {
       actions: z4.array(
         z4.object({
           action: z4.enum([
             "navigate",
+            "reload_tab",
+            "history",
             "click",
             "double_click",
+            "hover",
             "drag",
             "fill",
             "set_input_files",
@@ -1059,6 +1148,7 @@ function registerActionTools(server, hub) {
             "wait",
             "snapshot",
             "get_text",
+            "evaluate",
             "set_status"
           ]),
           params: z4.record(z4.any()).optional()
@@ -1069,6 +1159,69 @@ function registerActionTools(server, hub) {
     },
     ({ actions, tabId, stopOnError }) => withToolErrorHandling(
       () => hub.callExtension("batch", { actions, tabId, stopOnError: stopOnError ?? true }, 6e4)
+    )
+  );
+}
+
+// mcp-server/src/tools/debug-tools.js
+import { z as z5 } from "zod";
+function registerDebugTools(server, hub) {
+  server.tool(
+    "chrome_console",
+    "Capture or read browser console logs (console.log/warn/error and uncaught errors) for a Chrome tab via chrome.debugger.",
+    {
+      action: z5.enum(["enable", "read", "clear", "disable"]).describe("Enable capture, read buffered logs, clear buffer, or disable capture"),
+      level: z5.enum(["all", "log", "info", "warn", "error"]).optional().describe("Filter read logs by severity level (default all)"),
+      limit: z5.number().int().min(1).max(200).optional().describe("Maximum number of latest log entries to return (default 50)"),
+      tabId: z5.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab")
+    },
+    ({ action, level, limit, tabId }) => withToolErrorHandling(
+      () => hub.callExtension("console", {
+        action,
+        level: level ?? "all",
+        limit: limit ?? 50,
+        tabId
+      })
+    )
+  );
+  server.tool(
+    "chrome_network",
+    "Capture or inspect HTTP/XHR/Fetch network requests and status codes for a Chrome tab via chrome.debugger.",
+    {
+      action: z5.enum(["enable", "read", "clear", "disable"]).describe("Enable network tracking, read captured requests, clear buffer, or disable tracking"),
+      urlIncludes: z5.string().optional().describe("Filter captured requests whose URL contains this substring"),
+      failedOnly: z5.boolean().optional().describe("Only return failed or HTTP >= 400 requests (default false)"),
+      limit: z5.number().int().min(1).max(200).optional().describe("Maximum number of latest requests to return (default 50)"),
+      tabId: z5.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab")
+    },
+    ({ action, urlIncludes, failedOnly, limit, tabId }) => withToolErrorHandling(
+      () => hub.callExtension("network", {
+        action,
+        urlIncludes,
+        failedOnly: failedOnly ?? false,
+        limit: limit ?? 50,
+        tabId
+      })
+    )
+  );
+  server.tool(
+    "chrome_evaluate",
+    "Evaluate a JavaScript expression or async function body in the page's MAIN world and return its JSON-serializable result.",
+    {
+      expression: z5.string().min(1).describe("JavaScript expression or async IIFE to evaluate in the page context"),
+      frameId: z5.number().int().optional().describe("Optional iframe frameId"),
+      awaitPromise: z5.boolean().optional().describe("Await returned Promise if expression evaluates to a Promise (default true)"),
+      trusted: z5.boolean().optional().describe("Use CDP Runtime.evaluate instead of chrome.scripting.executeScript (default false)"),
+      tabId: z5.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab")
+    },
+    ({ expression, frameId, awaitPromise, trusted, tabId }) => withToolErrorHandling(
+      () => hub.callExtension("evaluate", {
+        expression,
+        frameId,
+        awaitPromise: awaitPromise ?? true,
+        trusted: trusted ?? false,
+        tabId
+      })
     )
   );
 }
@@ -1098,7 +1251,8 @@ async function main() {
     registerStatusTools,
     registerTabTools,
     registerInspectTools,
-    registerActionTools
+    registerActionTools,
+    registerDebugTools
   ]);
   const transport = new StdioServerTransport();
   await server.connect(transport);

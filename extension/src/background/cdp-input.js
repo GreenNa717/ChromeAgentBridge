@@ -1,10 +1,11 @@
 /**
- * Chrome Debugger (CDP) 可信输入、原生弹窗与文件上传模块
+ * Chrome Debugger (CDP) 可信输入、原生弹窗、文件上传与运行态观测模块
  *
  * 职责说明：
- * 1. 当网页严格校验 `event.isTrusted === true` 时，通过 CDP 派发硬件级鼠标与键盘事件。
+ * 1. 当网页严格校验 `event.isTrusted === true` 时，通过 CDP 派发硬件级鼠标与键盘事件（含 hover）。
  * 2. 监听并接管浏览器原生 JS 弹窗（`alert` / `confirm` / `prompt` / `beforeunload`）。
- * 3. 通过 `DOM.setFileInputFiles` 直接向 `<input type="file">` 注入本地文件路径，不弹系统文件选择器。
+ * 3. 通过 `DOM.setFileInputFiles` 直接向 `<input type="file">` 注入本地文件路径（优先轻量查询，兼容 Shadow DOM）。
+ * 4. 提供按需 Console / Network 观测缓冲、整页长截图 (`Page.captureScreenshot`) 与空闲自动分离调试器机制。
  */
 
 /** 已挂载调试器的标签页 ID 集合 */
@@ -13,8 +14,104 @@ const attachedTabs = new Set();
 /** 已启用 Page 域事件监听的标签页集合 */
 const pageEnabledTabs = new Set();
 
+/** 已开启控制台日志监听的标签页集合 */
+const consoleEnabledTabs = new Set();
+
+/** 已开启网络请求监听的标签页集合 */
+const networkEnabledTabs = new Set();
+
+/** 空闲自动分离调试器定时器（tabId -> timerId） */
+const idleDetachTimers = new Map();
+
+/** 空闲自动分离延迟毫秒数（30 秒无 CDP 操作且无常驻监听时自动消除黄条） */
+const IDLE_DETACH_MS = 30000;
+
+/** 每个标签页保留的最大 Console / Network 记录条数 */
+const MAX_BUFFER_ENTRIES = 200;
+
 /** 当前处于打开状态的原生 JS 弹窗记录（tabId -> dialogInfo） */
 const pendingDialogs = new Map();
+
+/** 控制台日志缓冲区（tabId -> Array<Record<string, any>>） */
+const consoleBuffers = new Map();
+
+/** 网络请求缓冲区（tabId -> { list: Array<Record<string, any>>, byId: Map<string, Record<string, any>> }） */
+const networkBuffers = new Map();
+
+/**
+ * 取消指定标签页的空闲自动分离定时器
+ * @param {number} tabId 标签页 ID
+ */
+function clearIdleDetachTimer(tabId) {
+  const timer = idleDetachTimers.get(tabId);
+  if (timer) {
+    clearTimeout(timer);
+    idleDetachTimers.delete(tabId);
+  }
+}
+
+/**
+ * 重置或调度指定标签页的空闲自动分离调试器定时器
+ * 仅当不存在未处理的 JS 弹窗且未开启 console/network 长时监听时触发自动分离
+ * @param {number} tabId 标签页 ID
+ */
+export function touchDebuggerActivity(tabId) {
+  clearIdleDetachTimer(tabId);
+  if (!attachedTabs.has(tabId)) return;
+  if (consoleEnabledTabs.has(tabId) || networkEnabledTabs.has(tabId)) return;
+  const timer = setTimeout(() => {
+    idleDetachTimers.delete(tabId);
+    if (!attachedTabs.has(tabId)) return;
+    if (pendingDialogs.has(tabId)) return;
+    if (consoleEnabledTabs.has(tabId) || networkEnabledTabs.has(tabId)) return;
+    detachDebugger(tabId).catch(() => {});
+  }, IDLE_DETACH_MS);
+  idleDetachTimers.set(tabId, timer);
+}
+
+/**
+ * 向指定标签页控制台缓冲区追加日志并限制上限
+ * @param {number} tabId 标签页 ID
+ * @param {Record<string, any>} entry 日志条目
+ */
+function pushConsoleEntry(tabId, entry) {
+  let buf = consoleBuffers.get(tabId);
+  if (!buf) {
+    buf = [];
+    consoleBuffers.set(tabId, buf);
+  }
+  buf.push(entry);
+  if (buf.length > MAX_BUFFER_ENTRIES) {
+    buf.splice(0, buf.length - MAX_BUFFER_ENTRIES);
+  }
+}
+
+/**
+ * 获取或初始化指定标签页网络缓冲区
+ * @param {number} tabId 标签页 ID
+ * @returns {{ list: Array<Record<string, any>>, byId: Map<string, Record<string, any>> }}
+ */
+function ensureNetworkBuffer(tabId) {
+  let buf = networkBuffers.get(tabId);
+  if (!buf) {
+    buf = { list: [], byId: new Map() };
+    networkBuffers.set(tabId, buf);
+  }
+  return buf;
+}
+
+/**
+ * 清理指定标签页的全部调试器状态与监听缓冲
+ * @param {number} tabId 标签页 ID
+ */
+function cleanupTabDebuggerState(tabId) {
+  clearIdleDetachTimer(tabId);
+  attachedTabs.delete(tabId);
+  pageEnabledTabs.delete(tabId);
+  consoleEnabledTabs.delete(tabId);
+  networkEnabledTabs.delete(tabId);
+  pendingDialogs.delete(tabId);
+}
 
 /**
  * 注册调试器分离、事件监听与标签页关闭清理逻辑
@@ -22,9 +119,7 @@ const pendingDialogs = new Map();
 export function initDebuggerLifecycleListeners() {
   chrome.debugger.onDetach.addListener((source) => {
     if (typeof source?.tabId === "number") {
-      attachedTabs.delete(source.tabId);
-      pageEnabledTabs.delete(source.tabId);
-      pendingDialogs.delete(source.tabId);
+      cleanupTabDebuggerState(source.tabId);
     }
   });
 
@@ -33,6 +128,7 @@ export function initDebuggerLifecycleListeners() {
     if (typeof tabId !== "number") return;
 
     if (method === "Page.javascriptDialogOpening") {
+      clearIdleDetachTimer(tabId);
       pendingDialogs.set(tabId, {
         url: params?.url || "",
         message: params?.message || "",
@@ -43,13 +139,95 @@ export function initDebuggerLifecycleListeners() {
       });
     } else if (method === "Page.javascriptDialogClosed") {
       pendingDialogs.delete(tabId);
+      touchDebuggerActivity(tabId);
+    } else if (method === "Runtime.consoleAPICalled" && consoleEnabledTabs.has(tabId)) {
+      const args = Array.isArray(params?.args)
+        ? params.args.map((a) => {
+            if (a.value !== undefined) return typeof a.value === "string" ? a.value : JSON.stringify(a.value);
+            return a.description || a.type || "";
+          })
+        : [];
+      const rawType = String(params?.type || "log").toLowerCase();
+      const level = rawType === "warning" ? "warn" : rawType;
+      pushConsoleEntry(tabId, {
+        source: "console",
+        level,
+        text: args.join(" ").slice(0, 1000),
+        timestamp: Date.now(),
+      });
+    } else if (method === "Runtime.exceptionThrown" && consoleEnabledTabs.has(tabId)) {
+      const details = params?.exceptionDetails || {};
+      const msg =
+        details.exception?.description ||
+        details.text ||
+        "Uncaught exception";
+      pushConsoleEntry(tabId, {
+        source: "exception",
+        level: "error",
+        text: String(msg).slice(0, 1000),
+        url: details.url || undefined,
+        line: typeof details.lineNumber === "number" ? details.lineNumber + 1 : undefined,
+        timestamp: Date.now(),
+      });
+    } else if (method === "Log.entryAdded" && consoleEnabledTabs.has(tabId)) {
+      const entry = params?.entry || {};
+      const rawLevel = String(entry.level || "info").toLowerCase();
+      pushConsoleEntry(tabId, {
+        source: entry.source || "browser",
+        level: rawLevel === "warning" ? "warn" : rawLevel,
+        text: String(entry.text || "").slice(0, 1000),
+        url: entry.url || undefined,
+        timestamp: Date.now(),
+      });
+    } else if (method === "Network.requestWillBeSent" && networkEnabledTabs.has(tabId)) {
+      const buf = ensureNetworkBuffer(tabId);
+      const reqId = params?.requestId;
+      if (!reqId) return;
+      const item = {
+        requestId: reqId,
+        url: params?.request?.url || "",
+        method: params?.request?.method || "GET",
+        type: params?.type || "Other",
+        status: null,
+        ok: null,
+        failed: false,
+        errorText: undefined,
+        startedAt: Date.now(),
+        durationMs: null,
+      };
+      buf.byId.set(reqId, item);
+      buf.list.push(item);
+      if (buf.list.length > MAX_BUFFER_ENTRIES) {
+        const dropped = buf.list.splice(0, buf.list.length - MAX_BUFFER_ENTRIES);
+        for (const d of dropped) {
+          buf.byId.delete(d.requestId);
+        }
+      }
+    } else if (method === "Network.responseReceived" && networkEnabledTabs.has(tabId)) {
+      const buf = networkBuffers.get(tabId);
+      const item = buf?.byId.get(params?.requestId);
+      if (!item) return;
+      const status = params?.response?.status ?? null;
+      item.status = status;
+      item.mimeType = params?.response?.mimeType || undefined;
+      item.ok = typeof status === "number" ? status < 400 : null;
+      item.failed = typeof status === "number" ? status >= 400 : false;
+      item.durationMs = Date.now() - item.startedAt;
+    } else if (method === "Network.loadingFailed" && networkEnabledTabs.has(tabId)) {
+      const buf = networkBuffers.get(tabId);
+      const item = buf?.byId.get(params?.requestId);
+      if (!item) return;
+      item.failed = true;
+      item.ok = false;
+      item.errorText = params?.errorText || "Loading failed";
+      item.durationMs = Date.now() - item.startedAt;
     }
   });
 
   chrome.tabs.onRemoved.addListener((tabId) => {
-    attachedTabs.delete(tabId);
-    pageEnabledTabs.delete(tabId);
-    pendingDialogs.delete(tabId);
+    cleanupTabDebuggerState(tabId);
+    consoleBuffers.delete(tabId);
+    networkBuffers.delete(tabId);
   });
 }
 
@@ -98,6 +276,15 @@ export async function ensureDebugger(tabId, enablePage = true) {
 }
 
 /**
+ * 判断指定标签页当前是否已附加调试器
+ * @param {number} tabId 标签页 ID
+ * @returns {boolean} 是否已附加
+ */
+export function isDebuggerAttached(tabId) {
+  return attachedTabs.has(tabId);
+}
+
+/**
  * 从指定标签页分离调试器（消除页面顶部调试横幅）
  * @param {number} tabId 目标标签页 ID
  * @returns {Promise<boolean>} 是否执行了分离操作
@@ -107,9 +294,7 @@ export async function detachDebugger(tabId) {
   try {
     await chrome.debugger.detach({ tabId });
   } finally {
-    attachedTabs.delete(tabId);
-    pageEnabledTabs.delete(tabId);
-    pendingDialogs.delete(tabId);
+    cleanupTabDebuggerState(tabId);
   }
   return true;
 }
@@ -223,19 +408,49 @@ export async function handleSetInputFiles(tabId, frameId, params, sendToTab, get
   try {
     await ensureDebugger(tabId, false);
     await chrome.debugger.sendCommand({ tabId }, "DOM.enable");
-    const docRes = await chrome.debugger.sendCommand({ tabId }, "DOM.getDocument", {
-      depth: -1,
-      pierce: true,
-    });
-    const node = findTaggedDomNode(docRes?.root, "data-agy-file-id", tagged.token);
-    if (!node || !node.backendNodeId) {
+
+    let backendNodeId = null;
+    if (frameId === 0) {
+      try {
+        const shallowDoc = await chrome.debugger.sendCommand({ tabId }, "DOM.getDocument", {
+          depth: 0,
+        });
+        if (shallowDoc?.root?.nodeId) {
+          const queried = await chrome.debugger.sendCommand({ tabId }, "DOM.querySelector", {
+            nodeId: shallowDoc.root.nodeId,
+            selector: `[data-agy-file-id="${tagged.token}"]`,
+          });
+          if (queried?.nodeId) {
+            const desc = await chrome.debugger.sendCommand({ tabId }, "DOM.describeNode", {
+              nodeId: queried.nodeId,
+            });
+            backendNodeId = desc?.node?.backendNodeId || null;
+          }
+        }
+      } catch {
+        backendNodeId = null;
+      }
+    }
+
+    // 若位于子 iframe 或开放 Shadow DOM 内，回退到穿透整树查询
+    if (!backendNodeId) {
+      const docRes = await chrome.debugger.sendCommand({ tabId }, "DOM.getDocument", {
+        depth: -1,
+        pierce: true,
+      });
+      const node = findTaggedDomNode(docRes?.root, "data-agy-file-id", tagged.token);
+      backendNodeId = node?.backendNodeId || null;
+    }
+
+    if (!backendNodeId) {
       throw new Error("Unable to locate target <input type='file'> node via CDP.");
     }
 
     await chrome.debugger.sendCommand({ tabId }, "DOM.setFileInputFiles", {
       files: tagged.multiple ? files : [files[0]],
-      backendNodeId: node.backendNodeId,
+      backendNodeId,
     });
+    touchDebuggerActivity(tabId);
   } finally {
     await sendToTab(
       tabId,
@@ -380,6 +595,7 @@ export async function handleTrustedMouseClick(
       modifiers,
     });
   }
+  touchDebuggerActivity(tabId);
 
   return {
     clicked: true,
@@ -473,6 +689,7 @@ export async function handleTrustedDrag(
     buttons: 0,
     clickCount: 1,
   });
+  touchDebuggerActivity(tabId);
 
   return {
     dragged: true,
@@ -531,5 +748,270 @@ export async function handleTrustedPressKey(tabId, frameId, params, sendToTab, g
   });
 
   const modPrefix = params.modifiers?.length ? `${params.modifiers.join("+")}+` : "";
+  touchDebuggerActivity(tabId);
   return { pressed: `${modPrefix}${params.key}`, trusted: true };
+}
+
+/**
+ * 执行 CDP 可信鼠标悬停事件（触发真实 hover 样式与菜单）
+ * @param {number} tabId 标签页 ID
+ * @param {number} frameId 目标 Frame ID
+ * @param {{ x: number, y: number }} frameOffset 目标 Frame 相对顶层视口偏移
+ * @param {Record<string, any>} params 悬停参数
+ * @param {(tabId: number, msg: any, allowInject?: boolean, frameId?: number) => Promise<any>} sendToTab 内容脚本通信函数
+ * @param {() => Record<string, any>} getHudSnapshot HUD 快照获取函数
+ * @returns {Promise<Record<string, any>>} 悬停结果
+ */
+export async function handleTrustedHover(
+  tabId,
+  frameId,
+  frameOffset,
+  params,
+  sendToTab,
+  getHudSnapshot
+) {
+  const prep = await sendToTab(
+    tabId,
+    {
+      type: "dom_action",
+      action: "prepare_click",
+      params: { ...params, hover: true },
+      hudSnapshot: frameId === 0 ? getHudSnapshot() : undefined,
+    },
+    true,
+    frameId
+  );
+  if (prep && prep.__error) throw new Error(prep.__error);
+
+  const absX = prep.cx + (frameOffset?.x || 0);
+  const absY = prep.cy + (frameOffset?.y || 0);
+
+  await ensureDebugger(tabId);
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x: absX,
+    y: absY,
+  });
+  touchDebuggerActivity(tabId);
+
+  return {
+    hovered: true,
+    trusted: true,
+    label: prep.label,
+    tag: prep.tag,
+    clientX: Math.round(absX * 100) / 100,
+    clientY: Math.round(absY * 100) / 100,
+  };
+}
+
+/**
+ * 使用 CDP `Page.captureScreenshot` 截取整页长图（超出当前视口区域）
+ * @param {number} tabId 标签页 ID
+ * @param {{ format?: "png" | "jpeg", quality?: number, autoDetach?: boolean }} params 截图参数
+ * @returns {Promise<{ base64: string, mimeType: string }>} 截图数据
+ */
+export async function captureCdpFullPageScreenshot(tabId, params = {}) {
+  const wasAttached = attachedTabs.has(tabId);
+  const format = params.format === "png" ? "png" : "jpeg";
+  const quality = Math.max(20, Math.min(100, params.quality ?? 85));
+
+  await ensureDebugger(tabId, true);
+  try {
+    const cmdParams = {
+      format,
+      captureBeyondViewport: true,
+      fromSurface: true,
+    };
+    if (format === "jpeg") {
+      cmdParams.quality = quality;
+    }
+    const res = await chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", cmdParams);
+    return {
+      base64: res.data,
+      mimeType: format === "png" ? "image/png" : "image/jpeg",
+    };
+  } finally {
+    const shouldAutoDetach = params.autoDetach ?? true;
+    if (
+      !wasAttached &&
+      shouldAutoDetach &&
+      !pendingDialogs.has(tabId) &&
+      !consoleEnabledTabs.has(tabId) &&
+      !networkEnabledTabs.has(tabId)
+    ) {
+      await detachDebugger(tabId).catch(() => {});
+    } else {
+      touchDebuggerActivity(tabId);
+    }
+  }
+}
+
+/**
+ * 启用、读取、清空或关闭标签页控制台日志采集
+ * @param {number} tabId 标签页 ID
+ * @param {{ action: "enable" | "read" | "clear" | "disable", level?: string, limit?: number }} params 参数
+ * @returns {Promise<Record<string, any>>} 操作结果
+ */
+export async function handleConsoleTool(tabId, params = {}) {
+  const op = params.action || "read";
+  if (op === "enable") {
+    clearIdleDetachTimer(tabId);
+    await ensureDebugger(tabId, false);
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Log.enable").catch(() => {});
+    consoleEnabledTabs.add(tabId);
+    return {
+      tabId,
+      enabled: true,
+      bufferedCount: consoleBuffers.get(tabId)?.length || 0,
+    };
+  }
+
+  if (op === "clear") {
+    consoleBuffers.set(tabId, []);
+    return { tabId, cleared: true };
+  }
+
+  if (op === "disable") {
+    consoleEnabledTabs.delete(tabId);
+    await chrome.debugger.sendCommand({ tabId }, "Log.disable").catch(() => {});
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.disable").catch(() => {});
+    touchDebuggerActivity(tabId);
+    return { tabId, enabled: false };
+  }
+
+  const all = consoleBuffers.get(tabId) || [];
+  const level = params.level || "all";
+  const filtered = level === "all" ? all : all.filter((item) => item.level === level);
+  const limit = Math.max(1, Math.min(200, params.limit ?? 50));
+  return {
+    tabId,
+    enabled: consoleEnabledTabs.has(tabId),
+    totalBuffered: all.length,
+    returnedCount: Math.min(limit, filtered.length),
+    entries: filtered.slice(-limit),
+  };
+}
+
+/**
+ * 启用、读取、清空或关闭标签页网络请求采集
+ * @param {number} tabId 标签页 ID
+ * @param {{ action: "enable" | "read" | "clear" | "disable", urlIncludes?: string, failedOnly?: boolean, limit?: number }} params 参数
+ * @returns {Promise<Record<string, any>>} 操作结果
+ */
+export async function handleNetworkTool(tabId, params = {}) {
+  const op = params.action || "read";
+  if (op === "enable") {
+    clearIdleDetachTimer(tabId);
+    await ensureDebugger(tabId, false);
+    await chrome.debugger.sendCommand({ tabId }, "Network.enable");
+    networkEnabledTabs.add(tabId);
+    return {
+      tabId,
+      enabled: true,
+      bufferedCount: networkBuffers.get(tabId)?.list.length || 0,
+    };
+  }
+
+  if (op === "clear") {
+    networkBuffers.set(tabId, { list: [], byId: new Map() });
+    return { tabId, cleared: true };
+  }
+
+  if (op === "disable") {
+    networkEnabledTabs.delete(tabId);
+    await chrome.debugger.sendCommand({ tabId }, "Network.disable").catch(() => {});
+    touchDebuggerActivity(tabId);
+    return { tabId, enabled: false };
+  }
+
+  const all = networkBuffers.get(tabId)?.list || [];
+  let filtered = all;
+  if (params.urlIncludes) {
+    filtered = filtered.filter((r) => r.url.includes(params.urlIncludes));
+  }
+  if (params.failedOnly) {
+    filtered = filtered.filter((r) => r.failed);
+  }
+  const limit = Math.max(1, Math.min(200, params.limit ?? 50));
+  return {
+    tabId,
+    enabled: networkEnabledTabs.has(tabId),
+    totalBuffered: all.length,
+    returnedCount: Math.min(limit, filtered.length),
+    requests: filtered.slice(-limit).map(({ requestId, ...rest }) => rest),
+  };
+}
+
+/**
+ * 在页面 MAIN 世界执行 JavaScript 表达式并返回可序列化结果
+ * 默认优先使用 `chrome.scripting.executeScript` 以避免显示调试横幅；开启 `trusted: true` 时走 CDP `Runtime.evaluate`
+ * @param {number} tabId 标签页 ID
+ * @param {number} frameId 目标 Frame ID
+ * @param {{ expression: string, awaitPromise?: boolean, trusted?: boolean }} params 执行参数
+ * @returns {Promise<Record<string, any>>} 求值结果
+ */
+export async function handleEvaluateTool(tabId, frameId, params = {}) {
+  const expr = String(params.expression || "").trim();
+  if (!expr) {
+    throw new Error("expression cannot be empty.");
+  }
+  const awaitPromise = params.awaitPromise ?? true;
+
+  if (params.trusted) {
+    await ensureDebugger(tabId, false);
+    const res = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+      expression: expr,
+      awaitPromise,
+      returnByValue: true,
+    });
+    touchDebuggerActivity(tabId);
+    if (res?.exceptionDetails) {
+      const errText =
+        res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        "Evaluation failed";
+      throw new Error(errText);
+    }
+    return {
+      tabId,
+      frameId,
+      trusted: true,
+      value: res?.result?.value,
+      type: res?.result?.type,
+    };
+  }
+
+  const target = frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
+  const execResults = await chrome.scripting.executeScript({
+    target,
+    world: "MAIN",
+    args: [expr, awaitPromise],
+    func: async (code, shouldAwait) => {
+      try {
+        const fn = new Function(`return (${code});`);
+        let val = fn();
+        if (shouldAwait && val && typeof val.then === "function") {
+          val = await val;
+        }
+        return { ok: true, value: val === undefined ? null : JSON.parse(JSON.stringify(val)) };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  });
+
+  const first = execResults?.[0]?.result;
+  if (!first) {
+    throw new Error("Failed to evaluate expression in target page.");
+  }
+  if (!first.ok) {
+    throw new Error(first.error || "Evaluation failed");
+  }
+  return {
+    tabId,
+    frameId,
+    trusted: false,
+    value: first.value,
+  };
 }

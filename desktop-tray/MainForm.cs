@@ -38,6 +38,7 @@ namespace ChromeAgentBridgeTray
         private Button _exitAppBtn;
         private Label _hintLabel;
         private Timer _pollTimer;
+        private int _refreshingFlag;
 
         /// <summary>
         /// 初始化桌面端控制窗口
@@ -60,6 +61,7 @@ namespace ChromeAgentBridgeTray
 
             InitializeLayout();
             ApplyTheme();
+            CreateHandle();
             RefreshStatus();
 
             _pollTimer = new Timer();
@@ -389,11 +391,51 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 查询本地 `/status` 并刷新状态文案、当前网页标题与联动按钮状态
+        /// 在后台线程池异步查询本地 `/status`，完成后回到 UI 线程刷新文案，避免轮询阻塞界面响应
         /// </summary>
         public void RefreshStatus()
         {
-            BridgeHealthStatus status = _manager.QueryFullStatus(_config.Port);
+            if (IsDisposed) return;
+            if (System.Threading.Interlocked.CompareExchange(ref _refreshingFlag, 1, 0) != 0)
+            {
+                return;
+            }
+
+            int port = _config.Port;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                BridgeHealthStatus status = null;
+                try
+                {
+                    status = _manager.QueryFullStatus(port);
+                }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref _refreshingFlag, 0);
+                }
+
+                if (status == null || IsDisposed) return;
+                try
+                {
+                    if (IsHandleCreated)
+                    {
+                        BeginInvoke(new Action<BridgeHealthStatus>(ApplyStatusToUi), status);
+                    }
+                }
+                catch
+                {
+                    // 忽略窗口关闭瞬间的异步回调异常
+                }
+            });
+        }
+
+        /// <summary>
+        /// 将查询得到的服务状态安全应用到 WinForms 控件
+        /// </summary>
+        /// <param name="status">实时健康状态快照</param>
+        private void ApplyStatusToUi(BridgeHealthStatus status)
+        {
+            if (IsDisposed) return;
             if (!status.Reachable)
             {
                 _statusSummaryLabel.Text = string.Format("服务未运行（端口 {0} 空闲）", _config.Port);

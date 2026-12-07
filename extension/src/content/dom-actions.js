@@ -2,10 +2,12 @@
  * 页面 DOM 动作执行引擎模块
  *
  * 职责说明：
- * 1. 基于动作映射表调度点击、双击、拖拽、输入、下拉选择、按键、滚动与等待动作。
- * 2. 支持批处理零延迟模式与基于 `MutationObserver` 的毫秒级事件等待。
- * 3. 提供 `registerAction` 扩展接口，方便后续直接新增自定义 DOM 动作。
+ * 1. 基于动作映射表调度点击、双击、悬停、拖拽、输入、下拉选择、按键、滚动与等待动作。
+ * 2. 支持批处理零延迟模式与基于节流 `MutationObserver` 的毫秒级条件等待（出现/消失/URL 匹配）。
+ * 3. 提供 `registerAction` 扩展接口，并集成 Shadow DOM 穿透查询与高风险文案兜底检测。
  */
+
+import { querySelectorDeep } from "./snapshot.js";
 
 /**
  * 异步延迟等待工具函数
@@ -366,15 +368,40 @@ export class DomActionExecutor {
   }
 
   /**
-   * 解析点击目标并定位最终视口坐标
-   * @param {Record<string, any>} params 点击参数
+   * 校验目标元素文本是否命中高风险敏感关键词（在页面侧做最后一道兜底保护）
+   * @param {Element} el 目标元素
+   * @param {string[]} [keywords] 高风险关键词列表
+   */
+  assertNotSensitiveElement(el, keywords) {
+    if (!Array.isArray(keywords) || keywords.length === 0) return;
+    const text = (this.snapshot.getElementLabel(el) || "").toLowerCase();
+    if (!text) return;
+    for (const kw of keywords) {
+      if (text.includes(kw)) {
+        const err = new Error(`__SENSITIVE_MATCH__:${kw}`);
+        throw err;
+      }
+    }
+  }
+
+  /**
+   * 解析点击/悬停目标并定位最终视口坐标
+   * @param {Record<string, any>} params 目标参数
    * @returns {Promise<{ el: Element, cx: number, cy: number, label: string }>}
    */
   async resolveClickPoint(params) {
     if (params.uid || params.selector) {
       const el = this.snapshot.resolveTarget(params);
+      if (Array.isArray(params.__sensitiveKeywords)) {
+        this.assertNotSensitiveElement(el, params.__sensitiveKeywords);
+      }
       const label = params.label || this.snapshot.getElementLabel(el);
-      const badge = `${params.doubleClick || params.clickCount === 2 ? "DBLCLICK" : "CLICK"} · ${label}`;
+      const badgePrefix = params.hover
+        ? "HOVER"
+        : params.doubleClick || params.clickCount === 2
+          ? "DBLCLICK"
+          : "CLICK";
+      const badge = `${badgePrefix} · ${label}`;
       const { cx, cy } = await this.focusAndHighlight(
         el,
         badge,
@@ -387,12 +414,16 @@ export class DomActionExecutor {
       const cx = params.x;
       const cy = params.y;
       const el = document.elementFromPoint(cx, cy) || document.body;
+      if (el && Array.isArray(params.__sensitiveKeywords)) {
+        this.assertNotSensitiveElement(el, params.__sensitiveKeywords);
+      }
       const label =
         params.label || `${this.snapshot.getElementLabel(el)} (${Math.round(cx)},${Math.round(cy)})`;
+      const badgePrefix = params.hover ? "HOVER" : "CLICK";
       if (el && el !== document.body) {
-        this.hud.highlightElement(el, `CLICK · ${label}`);
+        this.hud.highlightElement(el, `${badgePrefix} · ${label}`);
       }
-      this.hud.moveCursorTo(cx, cy, `CLICK · ${label}`);
+      this.hud.moveCursorTo(cx, cy, `${badgePrefix} · ${label}`);
       if (!this.inBatchMode) await sleep(12);
       return { el, cx, cy, label };
     }
@@ -548,6 +579,27 @@ export class DomActionExecutor {
 
     this.registerAction("click", (params) => clickHandler(params, false));
     this.registerAction("double_click", (params) => clickHandler(params, true));
+
+    this.registerAction("hover", async (params) => {
+      const { el, cx, cy, label } = await this.resolveClickPoint({ ...params, hover: true });
+      el.dispatchEvent(new PointerEvent("pointerover", makePointerEventInit(cx, cy)));
+      el.dispatchEvent(new MouseEvent("mouseover", makeMouseEventInit(cx, cy)));
+      el.dispatchEvent(
+        new PointerEvent("pointerenter", { ...makePointerEventInit(cx, cy), bubbles: false })
+      );
+      el.dispatchEvent(
+        new MouseEvent("mouseenter", { ...makeMouseEventInit(cx, cy), bubbles: false })
+      );
+      el.dispatchEvent(new PointerEvent("pointermove", makePointerEventInit(cx, cy)));
+      el.dispatchEvent(new MouseEvent("mousemove", makeMouseEventInit(cx, cy)));
+      return {
+        hovered: true,
+        label,
+        tag: el.tagName.toLowerCase(),
+        clientX: Math.round(cx * 100) / 100,
+        clientY: Math.round(cy * 100) / 100,
+      };
+    });
 
     this.registerAction("prepare_drag", (params) => {
       const { sourceEl, targetEl, sx, sy, tx, ty } = this.resolveDragEndpoints(params);
@@ -848,17 +900,34 @@ export class DomActionExecutor {
 
     this.registerAction("wait", async (params) => {
       const timeoutMs = params.ms ?? 8000;
-      if (!params.text && !params.selector) {
+      const hasCondition = Boolean(params.text || params.selector || params.urlIncludes);
+      if (!hasCondition) {
         await sleep(timeoutMs);
         return { waitedMs: timeoutMs, url: location.href };
       }
 
+      const waitHidden = Boolean(params.hidden);
       const checkMatch = () => {
-        if (params.selector && document.querySelector(params.selector)) {
-          return { matched: "selector", selector: params.selector, url: location.href };
+        if (params.urlIncludes) {
+          const hitUrl = location.href.includes(params.urlIncludes);
+          if (waitHidden ? !hitUrl : hitUrl) {
+            return { matched: "urlIncludes", urlIncludes: params.urlIncludes, hidden: waitHidden, url: location.href };
+          }
+          return null;
         }
-        if (params.text && (document.body?.innerText || "").includes(params.text)) {
-          return { matched: "text", text: params.text, url: location.href };
+        if (params.selector) {
+          const matchedEl = querySelectorDeep(params.selector, this.snapshot.overlayHost);
+          const visibleExists = Boolean(matchedEl && this.snapshot.getVisibleRect(matchedEl));
+          if (waitHidden ? !visibleExists : Boolean(matchedEl)) {
+            return { matched: "selector", selector: params.selector, hidden: waitHidden, url: location.href };
+          }
+          return null;
+        }
+        if (params.text) {
+          const hasText = (document.body?.innerText || "").includes(params.text);
+          if (waitHidden ? !hasText : hasText) {
+            return { matched: "text", text: params.text, hidden: waitHidden, url: location.href };
+          }
         }
         return null;
       };
@@ -871,8 +940,13 @@ export class DomActionExecutor {
         let observer = null;
         let fallbackTimer = null;
         let deadlineTimer = null;
+        let throttleTimer = null;
 
         const cleanup = () => {
+          if (throttleTimer) {
+            clearTimeout(throttleTimer);
+            throttleTimer = null;
+          }
           if (observer) {
             observer.disconnect();
             observer = null;
@@ -897,29 +971,47 @@ export class DomActionExecutor {
           }
         };
 
-        const root = document.documentElement || document.body;
-        if (root) {
-          observer = new MutationObserver(tryResolve);
-          observer.observe(root, {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            characterData: true,
-          });
+        // 对高频 DOM 变化做 30ms 合并节流，避免反复计算 innerText 引发卡顿
+        const scheduleCheck = () => {
+          if (settled || throttleTimer) return;
+          throttleTimer = setTimeout(() => {
+            throttleTimer = null;
+            tryResolve();
+          }, 30);
+        };
+
+        if (!params.urlIncludes) {
+          const root = document.documentElement || document.body;
+          if (root) {
+            observer = new MutationObserver(scheduleCheck);
+            observer.observe(root, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              characterData: true,
+            });
+          }
         }
 
-        fallbackTimer = setInterval(tryResolve, 50);
+        fallbackTimer = setInterval(tryResolve, 60);
         deadlineTimer = setTimeout(() => {
           if (settled) return;
           settled = true;
           cleanup();
-          reject(new Error(`Timed out waiting for ${params.selector || params.text}`));
+          const condName = params.selector || params.text || params.urlIncludes;
+          reject(
+            new Error(
+              `Timed out waiting for ${waitHidden ? "disappearance of " : ""}${condName}`
+            )
+          );
         }, timeoutMs);
       });
     });
 
     this.registerAction("get_text", (params) => {
-      const target = params.selector ? document.querySelector(params.selector) : document.body;
+      const target = params.selector
+        ? querySelectorDeep(params.selector, this.snapshot.overlayHost)
+        : document.body;
       if (!target) {
         throw new Error(`No element matched selector: ${params.selector}`);
       }
@@ -989,10 +1081,37 @@ export class DomActionExecutor {
 
     this.registerAction("get_iframe_offset", (params) => {
       const targetUrl = String(params.frameUrl || "");
+      const stripHash = (u) => {
+        const idx = u.indexOf("#");
+        return idx === -1 ? u : u.slice(0, idx);
+      };
+      const normTarget = stripHash(targetUrl);
       const iframes = document.querySelectorAll("iframe, frame");
+
       for (const frame of iframes) {
-        const src = frame.src || frame.getAttribute("src") || "";
-        if (targetUrl && (src === targetUrl || targetUrl.startsWith(src))) {
+        try {
+          const cwHref = frame.contentWindow?.location?.href;
+          if (cwHref && normTarget && stripHash(cwHref) === normTarget) {
+            const rect = frame.getBoundingClientRect();
+            return { x: Math.round(rect.left), y: Math.round(rect.top) };
+          }
+        } catch {
+          // 跨域 iframe 无法访问 contentWindow.location，回退到 src 属性比对
+        }
+
+        const rawSrc = frame.getAttribute("src") || frame.src || "";
+        let resolvedSrc = rawSrc;
+        try {
+          if (rawSrc) resolvedSrc = new URL(rawSrc, location.href).href;
+        } catch {
+          // 忽略非法 URL
+        }
+        const normSrc = stripHash(resolvedSrc);
+        if (
+          normTarget &&
+          normSrc &&
+          (normSrc === normTarget || normTarget.startsWith(normSrc) || normSrc.startsWith(normTarget))
+        ) {
           const rect = frame.getBoundingClientRect();
           return { x: Math.round(rect.left), y: Math.round(rect.top) };
         }

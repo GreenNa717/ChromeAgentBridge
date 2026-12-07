@@ -55,11 +55,12 @@ namespace ChromeAgentBridgeTray
         /// 根据可执行文件所在位置向上定位仓库根目录与 Node 路径
         /// </summary>
         /// <param name="exePath">当前 `.exe` 路径</param>
-        public BridgeProcessManager(string exePath)
+        /// <param name="preferredNodePath">可选的用户自定义 `node.exe` 路径</param>
+        public BridgeProcessManager(string exePath, string preferredNodePath = null)
         {
             _projectRoot = ResolveProjectRoot(exePath);
             _serverEntry = Path.Combine(_projectRoot, "mcp-server", "index.js");
-            _nodeExe = ResolveNodeExecutable();
+            _nodeExe = ResolveNodeExecutable(preferredNodePath);
         }
 
         /// <summary>
@@ -83,10 +84,16 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 从 PATH 或常见安装位置解析 `node.exe` 可执行路径
+        /// 按用户配置、环境变量 PATH、NVM 及常见安装目录顺序解析 `node.exe` 可执行路径
         /// </summary>
-        private static string ResolveNodeExecutable()
+        /// <param name="preferredNodePath">可选用户配置的 Node 路径</param>
+        private static string ResolveNodeExecutable(string preferredNodePath)
         {
+            if (!string.IsNullOrWhiteSpace(preferredNodePath) && File.Exists(preferredNodePath))
+            {
+                return preferredNodePath;
+            }
+
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
             foreach (string segment in pathEnv.Split(';'))
             {
@@ -95,14 +102,20 @@ namespace ChromeAgentBridgeTray
                 string candidate = Path.Combine(trimmed, "node.exe");
                 if (File.Exists(candidate)) return candidate;
             }
+
+            string nvmSymlink = Environment.GetEnvironmentVariable("NVM_SYMLINK") ?? string.Empty;
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string[] fallbacks =
             {
-                @"D:\04-Dev-Env\Node\node.exe",
+                string.IsNullOrEmpty(nvmSymlink) ? string.Empty : Path.Combine(nvmSymlink, "node.exe"),
+                Path.Combine(localAppData, "Programs", "nodejs", "node.exe"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "nodejs", "node.exe"),
+                @"D:\04-Dev-Env\Node\node.exe",
             };
             foreach (string f in fallbacks)
             {
-                if (File.Exists(f)) return f;
+                if (!string.IsNullOrEmpty(f) && File.Exists(f)) return f;
             }
             return "node";
         }

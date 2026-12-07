@@ -10,6 +10,7 @@
 
 import {
   runtimeState,
+  HIGH_RISK_KEYWORDS,
   isInjectableUrl,
   pushActionLog,
   getHudSnapshot,
@@ -28,8 +29,12 @@ import {
   handleDialogAction,
   handleSetInputFiles,
   handleTrustedMouseClick,
+  handleTrustedHover,
   handleTrustedDrag,
   handleTrustedPressKey,
+  handleConsoleTool,
+  handleNetworkTool,
+  handleEvaluateTool,
 } from "./cdp-input.js";
 import { captureTabScreenshot } from "./screenshot.js";
 
@@ -38,6 +43,7 @@ const DOM_ACTIONS = new Set([
   "snapshot",
   "click",
   "double_click",
+  "hover",
   "drag",
   "fill",
   "select_option",
@@ -52,10 +58,13 @@ const DOM_ACTIONS = new Set([
 const MUTATING_ACTIONS = new Set([
   "open_tab",
   "navigate",
+  "reload_tab",
+  "history",
   "select_tab",
   "close_tab",
   "click",
   "double_click",
+  "hover",
   "drag",
   "fill",
   "set_input_files",
@@ -64,14 +73,18 @@ const MUTATING_ACTIONS = new Set([
   "press_key",
   "scroll",
   "wait",
+  "evaluate",
   "batch",
 ]);
 
 /** 记录最近由现有受控标签页打开的子标签页（openerTabId -> Array<{ tabId, url, title, active, createdAt }>） */
 const recentOpenedByOpener = new Map();
 
-/** 记录每个 tab 中子 frame 的 URL 映射，用于跨 frame 计算坐标偏移 */
-const tabFrameUrlMap = new Map();
+/** 记录每个 tab 中子 frame 的元数据映射（frameId -> { url, parentFrameId }），用于嵌套跨 frame 坐标偏移累加 */
+const tabFrameMetaMap = new Map();
+
+/** 缓存每个 tab 最近一次快照的元素文本标签（uid -> labelText），用于仅传 uid 时的高风险动作拦截 */
+const tabSnapshotLabels = new Map();
 
 /**
  * 注册新标签页创建监听器，用于追踪点击 `target="_blank"` 或 `window.open` 打开的新标签
@@ -94,7 +107,8 @@ export function initTabTrackingListeners() {
 
   chrome.tabs.onRemoved.addListener((tabId) => {
     recentOpenedByOpener.delete(tabId);
-    tabFrameUrlMap.delete(tabId);
+    tabFrameMetaMap.delete(tabId);
+    tabSnapshotLabels.delete(tabId);
   });
 }
 
@@ -178,32 +192,48 @@ export async function sendToTabContent(tabId, message, allowInject = true, frame
 }
 
 /**
- * 查询子 frame 相对顶层标签页视口的坐标偏移量（用于子 iframe 局部裁剪与 CDP 绝对坐标）
+ * 查询子 frame 相对顶层标签页视口的坐标偏移量（沿 parentFrameId 链逐层累加，兼容多层嵌套 iframe）
  * @param {number} tabId 标签页 ID
  * @param {number} frameId 目标 Frame ID
  * @returns {Promise<{ x: number, y: number }>} 视口坐标偏移
  */
 async function resolveFrameViewportOffset(tabId, frameId) {
   if (!frameId || frameId === 0) return { x: 0, y: 0 };
-  const frameUrl = tabFrameUrlMap.get(tabId)?.get(frameId) || "";
-  try {
-    const res = await sendToTabContent(
-      tabId,
-      {
-        type: "dom_action",
-        action: "get_iframe_offset",
-        params: { frameUrl },
-      },
-      true,
-      0
-    );
-    if (res && typeof res.x === "number" && typeof res.y === "number") {
-      return { x: res.x, y: res.y };
+  const frameMap = tabFrameMetaMap.get(tabId);
+  if (!frameMap) return { x: 0, y: 0 };
+
+  let totalX = 0;
+  let totalY = 0;
+  let curId = frameId;
+  const visited = new Set();
+
+  while (curId && curId !== 0 && !visited.has(curId)) {
+    visited.add(curId);
+    const meta = frameMap.get(curId);
+    if (!meta || !meta.url) break;
+    const parentId = typeof meta.parentFrameId === "number" && meta.parentFrameId >= 0 ? meta.parentFrameId : 0;
+    try {
+      const res = await sendToTabContent(
+        tabId,
+        {
+          type: "dom_action",
+          action: "get_iframe_offset",
+          params: { frameUrl: meta.url },
+        },
+        true,
+        parentId
+      );
+      if (res && typeof res.x === "number" && typeof res.y === "number") {
+        totalX += res.x;
+        totalY += res.y;
+      }
+    } catch {
+      // 忽略跨域或不可达父级 frame 查询失败
     }
-  } catch {
-    // 忽略跨域或动态 frame 查询失败
+    curId = parentId;
   }
-  return { x: 0, y: 0 };
+
+  return { x: totalX, y: totalY };
 }
 
 /**
@@ -286,6 +316,20 @@ function waitForTabLoad(tabId, timeoutMs = 15000) {
 }
 
 /**
+ * 触发高风险操作保护拦截：将状态置为暂停、写入日志并抛出明确中文提示
+ * @param {string} riskKeyword 命中的高风险关键词
+ * @returns {Promise<never>}
+ */
+async function triggerSensitivePause(riskKeyword) {
+  runtimeState.paused = true;
+  pushActionLog("waiting_user", `检测到高风险操作 (${riskKeyword})，等待人工确认`);
+  await persistAndBroadcastState();
+  throw new Error(
+    `检测到高风险敏感操作关键词 "${riskKeyword}"，已自动暂停等待人工确认。请由用户在页面状态栏或托盘点击「继续」后再执行。`
+  );
+}
+
+/**
  * 检查受保护域名与高风险敏感操作，命中时自动暂停并通知用户确认
  * @param {chrome.tabs.Tab} tab 目标标签页
  * @param {string} action 动作名
@@ -293,7 +337,9 @@ function waitForTabLoad(tabId, timeoutMs = 15000) {
  * @returns {Promise<void>}
  */
 async function enforceProtectionGuard(tab, action, params) {
-  if (!MUTATING_ACTIONS.has(action) || action === "wait" || action === "scroll") return;
+  if (!MUTATING_ACTIONS.has(action) || action === "wait" || action === "scroll" || action === "hover") {
+    return;
+  }
 
   const matchedDomain = findMatchedProtectedDomain(tab?.url);
   if (matchedDomain && !isProtectedTabApproved(tab.id, tab.url)) {
@@ -305,19 +351,44 @@ async function enforceProtectionGuard(tab, action, params) {
     );
   }
 
-  const riskKeyword = findSensitiveActionKeyword(action, params);
+  const cachedLabel = params?.uid ? tabSnapshotLabels.get(tab.id)?.get(params.uid) || "" : "";
+  const riskKeyword = findSensitiveActionKeyword(action, params, cachedLabel);
   if (riskKeyword) {
-    runtimeState.paused = true;
-    pushActionLog("waiting_user", `检测到高风险操作 (${riskKeyword})，等待人工确认`);
-    await persistAndBroadcastState();
-    throw new Error(
-      `检测到高风险敏感操作关键词 "${riskKeyword}"，已自动暂停等待人工确认。请由用户在页面状态栏或托盘点击「继续」后再执行。`
-    );
+    await triggerSensitivePause(riskKeyword);
   }
 }
 
 /**
- * 采集顶层页面以及所有可访问子 iframe 的交互快照并合并返回
+ * 带单帧超时保护的子 frame 快照请求，防止无响应广告 frame 拖慢整体快照
+ * @param {number} tabId 标签页 ID
+ * @param {number} frameId Frame ID
+ * @param {number} maxElements 最大元素数
+ * @param {boolean} viewportOnly 是否仅采集视口内元素
+ * @returns {Promise<Record<string, any> | null>}
+ */
+function fetchChildFrameSnapshot(tabId, frameId, maxElements, viewportOnly) {
+  return Promise.race([
+    sendToTabContent(
+      tabId,
+      {
+        type: "dom_action",
+        action: "snapshot",
+        params: {
+          maxElements,
+          includeText: false,
+          viewportOnly,
+          prefix: `f${frameId}_`,
+        },
+      },
+      true,
+      frameId
+    ).catch(() => null),
+    new Promise((resolve) => setTimeout(() => resolve(null), 800)),
+  ]);
+}
+
+/**
+ * 采集顶层页面以及所有可访问子 iframe 的交互快照并并发合并返回
  * @param {chrome.tabs.Tab} tab 目标标签页
  * @param {Record<string, any>} params 快照参数
  * @returns {Promise<Record<string, any>>} 合并后的跨 frame 快照结果
@@ -347,33 +418,39 @@ async function collectMultiFrameSnapshot(tab, params) {
     }
   }
 
-  const urlMap = new Map();
+  const metaMap = new Map();
+  const injectableFrames = [];
+  for (const frame of frames) {
+    if (!frame || frame.frameId === 0) continue;
+    metaMap.set(frame.frameId, {
+      url: frame.url || "",
+      parentFrameId: typeof frame.parentFrameId === "number" ? frame.parentFrameId : 0,
+    });
+    if (isInjectableUrl(frame.url)) {
+      injectableFrames.push(frame);
+    }
+  }
+  tabFrameMetaMap.set(tab.id, metaMap);
+
   const childSummaries = [];
   const mergedElements = [...(topRes.elements || [])];
   const mergedScrollables = [...(topRes.scrollableContainers || [])];
   const maxTotal = params.maxElements ?? 180;
+  const remainingBudget = Math.max(0, maxTotal - mergedElements.length);
 
-  for (const frame of frames) {
-    if (!frame || frame.frameId === 0) continue;
-    urlMap.set(frame.frameId, frame.url || "");
-    if (!isInjectableUrl(frame.url)) continue;
-    if (mergedElements.length >= maxTotal) break;
+  if (injectableFrames.length > 0 && remainingBudget > 0) {
+    const perFrameLimit = Math.max(20, Math.min(80, remainingBudget));
+    const settled = await Promise.allSettled(
+      injectableFrames.map((frame) =>
+        fetchChildFrameSnapshot(tab.id, frame.frameId, perFrameLimit, Boolean(params.viewportOnly))
+      )
+    );
 
-    try {
-      const childRes = await sendToTabContent(
-        tab.id,
-        {
-          type: "dom_action",
-          action: "snapshot",
-          params: {
-            maxElements: Math.max(20, maxTotal - mergedElements.length),
-            includeText: false,
-            prefix: `f${frame.frameId}_`,
-          },
-        },
-        true,
-        frame.frameId
-      );
+    for (let idx = 0; idx < injectableFrames.length; idx += 1) {
+      if (mergedElements.length >= maxTotal) break;
+      const frame = injectableFrames[idx];
+      const item = settled[idx];
+      const childRes = item.status === "fulfilled" ? item.value : null;
       if (!childRes || childRes.__error) continue;
 
       const childEls = (childRes.elements || []).map((el) => ({
@@ -394,16 +471,21 @@ async function collectMultiFrameSnapshot(tab, params) {
         url: frame.url,
         elementCount: childEls.length,
       });
-    } catch {
-      // 跳过被沙盒/权限拦截的子 frame
     }
   }
 
-  tabFrameUrlMap.set(tab.id, urlMap);
+  const finalElements = mergedElements.slice(0, maxTotal);
+  const labelMap = new Map();
+  for (const el of finalElements) {
+    if (el?.uid) {
+      labelMap.set(el.uid, `${el.ariaLabel || ""} ${el.text || ""}`.trim());
+    }
+  }
+  tabSnapshotLabels.set(tab.id, labelMap);
 
   const output = {
     ...topRes,
-    elements: mergedElements.slice(0, maxTotal),
+    elements: finalElements,
     scrollableContainers: mergedScrollables,
   };
   if (childSummaries.length > 0) {
@@ -461,6 +543,8 @@ function summarizeDomAction(action, params) {
       return `正在点击: ${targetDesc}`;
     case "double_click":
       return `正在双击: ${targetDesc}`;
+    case "hover":
+      return `正在悬停: ${targetDesc}`;
     case "drag":
       return `正在拖拽: ${params.label || params.fromUid || params.fromSelector || "起点"} → ${params.toUid || params.toSelector || "终点"}`;
     case "fill":
@@ -476,7 +560,13 @@ function summarizeDomAction(action, params) {
     case "scroll":
       return `正在滚动 (${params.containerUid || params.containerSelector ? "局部容器" : params.direction || "element"})`;
     case "wait":
-      return params.text ? `等待文本: ${params.text}` : params.selector ? `等待元素: ${params.selector}` : `等待 ${params.ms}ms`;
+      return params.urlIncludes
+        ? `等待路由: ${params.urlIncludes}`
+        : params.text
+          ? `等待文本: ${params.text}`
+          : params.selector
+            ? `等待元素: ${params.selector}`
+            : `等待 ${params.ms}ms`;
     case "get_text":
       return "正在读取页面文本...";
     case "set_status":
@@ -502,6 +592,8 @@ function recordDomCompletionLog(action, params, result) {
     pushActionLog("done", `已点击: ${result?.label || targetDesc}`);
   } else if (action === "double_click") {
     pushActionLog("done", `已双击: ${result?.label || targetDesc}`);
+  } else if (action === "hover") {
+    pushActionLog("done", `已悬停: ${result?.label || targetDesc}`);
   } else if (action === "drag") {
     pushActionLog("done", `已完成拖拽: ${result?.from?.label || ""} → ${result?.to?.label || ""}`);
   } else if (action === "fill") {
@@ -654,6 +746,43 @@ export async function handleAction(action, params) {
       };
     }
 
+    case "reload_tab": {
+      const tab = await resolveTab(params.tabId);
+      pushActionLog("working", `正在刷新页面: ${tab.title || tab.url}`);
+      schedulePersistAndBroadcast(0);
+      await chrome.tabs.reload(tab.id, { bypassCache: Boolean(params.bypassCache) });
+      const loaded = await waitForTabLoad(tab.id);
+      pushActionLog("done", `已刷新: ${loaded.title || loaded.url}`);
+      schedulePersistAndBroadcast();
+      return {
+        tabId: loaded.id,
+        title: loaded.title,
+        url: loaded.url,
+        bypassCache: Boolean(params.bypassCache),
+      };
+    }
+
+    case "history": {
+      const tab = await resolveTab(params.tabId);
+      const dir = params.direction === "forward" ? "forward" : "back";
+      pushActionLog("working", dir === "forward" ? "正在前进历史页..." : "正在后退历史页...");
+      schedulePersistAndBroadcast(0);
+      if (dir === "forward") {
+        await chrome.tabs.goForward(tab.id);
+      } else {
+        await chrome.tabs.goBack(tab.id);
+      }
+      const loaded = await waitForTabLoad(tab.id, 8000);
+      pushActionLog("done", `已导航到: ${loaded.title || loaded.url}`);
+      schedulePersistAndBroadcast();
+      return {
+        tabId: loaded.id,
+        direction: dir,
+        title: loaded.title,
+        url: loaded.url,
+      };
+    }
+
     case "select_tab": {
       const tab = await chrome.tabs.get(params.tabId);
       await chrome.tabs.update(tab.id, { active: true });
@@ -723,6 +852,23 @@ export async function handleAction(action, params) {
       return { tabId: tab.id, ...res };
     }
 
+    case "console": {
+      const tab = await resolveTab(params.tabId);
+      return handleConsoleTool(tab.id, params);
+    }
+
+    case "network": {
+      const tab = await resolveTab(params.tabId);
+      return handleNetworkTool(tab.id, params);
+    }
+
+    case "evaluate": {
+      const tab = await resolveTab(params.tabId);
+      await enforceProtectionGuard(tab, "evaluate", params);
+      const { frameId } = normalizeFrameParams(params);
+      return handleEvaluateTool(tab.id, frameId, params);
+    }
+
     case "batch": {
       const steps = Array.isArray(params.actions) ? params.actions : [];
       if (steps.length === 0) throw new Error("batch actions list cannot be empty.");
@@ -772,6 +918,12 @@ export async function handleAction(action, params) {
             if (normalized.frameId !== firstFrameId) break;
 
             await enforceProtectionGuard(tab, cur.action, curParams);
+            if (
+              runtimeState.guardSensitiveActions &&
+              (cur.action === "click" || cur.action === "double_click")
+            ) {
+              normalized.localParams.__sensitiveKeywords = HIGH_RISK_KEYWORDS;
+            }
             chunk.push({ index: i, action: cur.action, params: normalized.localParams });
             i += 1;
           }
@@ -826,6 +978,11 @@ export async function handleAction(action, params) {
                   result: payload,
                 });
               } else {
+                const rawErr = String(item.error || "");
+                if (rawErr.startsWith("__SENSITIVE_MATCH__:")) {
+                  const kw = rawErr.slice("__SENSITIVE_MATCH__:".length);
+                  await triggerSensitivePause(kw);
+                }
                 if (stopOnError) {
                   schedulePersistAndBroadcast();
                   throw new Error(`Batch failed at step ${src.index} (${src.action}): ${item.error}`);
@@ -862,6 +1019,7 @@ export async function handleAction(action, params) {
 
     case "click":
     case "double_click":
+    case "hover":
     case "drag":
     case "fill":
     case "select_option":
@@ -874,6 +1032,13 @@ export async function handleAction(action, params) {
       await enforceProtectionGuard(tab, action, params);
 
       const { frameId, localParams } = normalizeFrameParams(params);
+      if (
+        runtimeState.guardSensitiveActions &&
+        (action === "click" || action === "double_click")
+      ) {
+        localParams.__sensitiveKeywords = HIGH_RISK_KEYWORDS;
+      }
+
       const logState = action === "set_status" ? params.state || "working" : "working";
       if (action !== "get_text") {
         pushActionLog(logState, summarizeDomAction(action, params));
@@ -881,50 +1046,69 @@ export async function handleAction(action, params) {
 
       const actionStartTs = Date.now();
       let result;
-      if (localParams.trusted && (action === "click" || action === "double_click")) {
-        const offset = await resolveFrameViewportOffset(tab.id, frameId);
-        result = await handleTrustedMouseClick(
-          tab.id,
-          frameId,
-          offset,
-          localParams,
-          action === "double_click" || Boolean(localParams.doubleClick) || localParams.clickCount === 2,
-          sendToTabContent,
-          getHudSnapshot
-        );
-      } else if (localParams.trusted && action === "drag") {
-        const offset = await resolveFrameViewportOffset(tab.id, frameId);
-        result = await handleTrustedDrag(
-          tab.id,
-          frameId,
-          offset,
-          localParams,
-          sendToTabContent,
-          getHudSnapshot
-        );
-      } else if (localParams.trusted && action === "press_key") {
-        result = await handleTrustedPressKey(
-          tab.id,
-          frameId,
-          localParams,
-          sendToTabContent,
-          getHudSnapshot
-        );
-      } else {
-        result = await sendToTabContent(
-          tab.id,
-          {
-            type: "dom_action",
-            action,
-            params: localParams,
-            hudSnapshot: frameId === 0 ? getHudSnapshot() : undefined,
-          },
-          true,
-          frameId
-        );
-        if (result && result.__error) {
-          throw new Error(result.__error);
+      try {
+        if (localParams.trusted && (action === "click" || action === "double_click")) {
+          const offset = await resolveFrameViewportOffset(tab.id, frameId);
+          result = await handleTrustedMouseClick(
+            tab.id,
+            frameId,
+            offset,
+            localParams,
+            action === "double_click" || Boolean(localParams.doubleClick) || localParams.clickCount === 2,
+            sendToTabContent,
+            getHudSnapshot
+          );
+        } else if (localParams.trusted && action === "hover") {
+          const offset = await resolveFrameViewportOffset(tab.id, frameId);
+          result = await handleTrustedHover(
+            tab.id,
+            frameId,
+            offset,
+            localParams,
+            sendToTabContent,
+            getHudSnapshot
+          );
+        } else if (localParams.trusted && action === "drag") {
+          const offset = await resolveFrameViewportOffset(tab.id, frameId);
+          result = await handleTrustedDrag(
+            tab.id,
+            frameId,
+            offset,
+            localParams,
+            sendToTabContent,
+            getHudSnapshot
+          );
+        } else if (localParams.trusted && action === "press_key") {
+          result = await handleTrustedPressKey(
+            tab.id,
+            frameId,
+            localParams,
+            sendToTabContent,
+            getHudSnapshot
+          );
+        } else {
+          result = await sendToTabContent(
+            tab.id,
+            {
+              type: "dom_action",
+              action,
+              params: localParams,
+              hudSnapshot: frameId === 0 ? getHudSnapshot() : undefined,
+            },
+            true,
+            frameId
+          );
+          if (result && result.__error) {
+            throw new Error(result.__error);
+          }
         }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith("__SENSITIVE_MATCH__:")) {
+          const kw = msg.slice("__SENSITIVE_MATCH__:".length);
+          await triggerSensitivePause(kw);
+        }
+        throw err;
       }
 
       const openedTab =

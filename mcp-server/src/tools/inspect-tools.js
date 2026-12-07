@@ -14,18 +14,20 @@ import { errorResult, withToolErrorHandling } from "./registry.js";
 export function registerInspectTools(server, hub) {
   server.tool(
     "chrome_snapshot",
-    "Capture interactive elements (uid e1, e2...), scrollable containers (uid s1, s2...), page metadata, and visible text excerpt from a Chrome tab.",
+    "Capture interactive elements (uid e1, e2... including open Shadow DOM), scrollable containers (uid s1, s2...), page metadata, and visible text excerpt from a Chrome tab.",
     {
       tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
       maxElements: z.number().int().min(10).max(500).optional().describe("Max interactive elements to return (default 180)"),
       includeText: z.boolean().optional().describe("Include visible page text excerpt (default true)"),
+      viewportOnly: z.boolean().optional().describe("Only collect elements intersecting the current viewport to reduce token usage (default false)"),
     },
-    ({ tabId, maxElements, includeText }) =>
+    ({ tabId, maxElements, includeText, viewportOnly }) =>
       withToolErrorHandling(() =>
         hub.callExtension("snapshot", {
           tabId,
           maxElements: maxElements ?? 180,
           includeText: includeText ?? true,
+          viewportOnly: viewportOnly ?? false,
         })
       )
   );
@@ -52,7 +54,7 @@ export function registerInspectTools(server, hub) {
 
   server.tool(
     "chrome_screenshot",
-    "Capture a visible screenshot of the Chrome tab, optionally cropped to a uid, CSS selector, or clip box and upscaled for tiny text.",
+    "Capture a visible screenshot or full-page screenshot of the Chrome tab, optionally cropped to a uid, CSS selector, or clip box and upscaled for tiny text.",
     {
       tabId: z.number().int().optional().describe("Optional Chrome tab ID"),
       uid: z.string().optional().describe("Crop screenshot to this element uid"),
@@ -71,11 +73,13 @@ export function registerInspectTools(server, hub) {
       scale: z.number().min(1).max(4).optional().describe("Upscale factor for cropped region (default 2 when cropping, 1 for full viewport)"),
       format: z.enum(["jpeg", "png"]).optional().describe("Image format (default png when cropping, jpeg for full viewport)"),
       quality: z.number().int().min(20).max(100).optional().describe("JPEG quality 20-100 (default 85)"),
-      hideOverlay: z.boolean().optional().describe("Temporarily hide the HUD overlay during capture (default true when cropping)"),
+      hideOverlay: z.boolean().optional().describe("Temporarily hide the HUD overlay during capture (default true when cropping or fullPage)"),
+      fullPage: z.boolean().optional().describe("Capture the entire scrollable page via CDP Page.captureScreenshot (ignored if uid/selector/clip is provided)"),
+      autoDetach: z.boolean().optional().describe("Automatically detach temporary CDP debugger after fullPage screenshot (default true)"),
     },
     async (params) => {
       try {
-        const res = await hub.callExtension("screenshot", params);
+        const res = await hub.callExtension("screenshot", params, params.fullPage ? 35000 : undefined);
         return {
           content: [
             {
@@ -90,6 +94,7 @@ export function registerInspectTools(server, hub) {
                 title: res.title,
                 url: res.url,
                 cropped: res.cropped,
+                fullPage: Boolean(res.fullPage),
                 clip: res.clip,
                 scale: res.scale,
                 width: res.width,

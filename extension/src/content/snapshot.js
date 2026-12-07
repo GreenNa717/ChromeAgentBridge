@@ -31,6 +31,88 @@ const STANDARD_INTERACTIVE_SELECTOR = [
 const DROP_TARGET_SELECTOR = "[class*='drop-target'],[class*='dropzone'],[aria-dropeffect]";
 
 /**
+ * 判断两个矩形是否与当前视口区域有交集
+ * @param {DOMRect} rect 元素边界矩形
+ * @returns {boolean} 是否处于视口范围内
+ */
+function intersectsViewport(rect) {
+  return (
+    rect.bottom >= 0 &&
+    rect.right >= 0 &&
+    rect.top <= window.innerHeight &&
+    rect.left <= window.innerWidth
+  );
+}
+
+/**
+ * 递归穿透所有开放 Shadow DOM 收集匹配 CSS 选择器的元素列表
+ * @param {Document | ShadowRoot | Element} root 起始根节点
+ * @param {string} selector CSS 选择器
+ * @param {Element | null} [ignoreHost=null] 需跳过的宿主节点（例如扩展自身的 HUD）
+ * @param {Element[]} [out=[]] 累加结果数组
+ * @returns {Element[]} 匹配的元素集合
+ */
+export function querySelectorAllDeep(root, selector, ignoreHost = null, out = []) {
+  if (!root || typeof root.querySelectorAll !== "function") return out;
+  try {
+    const direct = root.querySelectorAll(selector);
+    for (const el of direct) {
+      if (ignoreHost && (el === ignoreHost || ignoreHost.contains(el))) continue;
+      out.push(el);
+    }
+  } catch {
+    // 忽略非法选择器导致的查询异常
+  }
+
+  const walkerRoot = root instanceof Document ? root.documentElement : root;
+  if (!walkerRoot) return out;
+  const children = walkerRoot.querySelectorAll("*");
+  for (const host of children) {
+    if (ignoreHost && (host === ignoreHost || ignoreHost.contains(host))) continue;
+    if (host.shadowRoot) {
+      querySelectorAllDeep(host.shadowRoot, selector, ignoreHost, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * 穿透开放 Shadow DOM 查找单个元素（支持 `host >>> inner` 显式链式语法或自动深度回退）
+ * @param {string} selector CSS 选择器（支持 `>>>` 穿透分隔符）
+ * @param {Element | null} [ignoreHost=null] 需跳过的 HUD 宿主节点
+ * @returns {Element | null} 命中的首个元素
+ */
+export function querySelectorDeep(selector, ignoreHost = null) {
+  if (!selector || typeof selector !== "string") return null;
+  if (selector.includes(">>>")) {
+    const parts = selector
+      .split(">>>")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let currentRoot = document;
+    let currentEl = null;
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      const searchRoot = currentEl?.shadowRoot || currentRoot;
+      currentEl = searchRoot?.querySelector(part) || null;
+      if (!currentEl) return null;
+      if (ignoreHost && (currentEl === ignoreHost || ignoreHost.contains(currentEl))) return null;
+      if (i < parts.length - 1) {
+        currentRoot = currentEl.shadowRoot || currentEl;
+      }
+    }
+    return currentEl;
+  }
+
+  const direct = document.querySelector(selector);
+  if (direct && (!ignoreHost || (direct !== ignoreHost && !ignoreHost.contains(direct)))) {
+    return direct;
+  }
+  const deepMatches = querySelectorAllDeep(document, selector, ignoreHost, []);
+  return deepMatches[0] || null;
+}
+
+/**
  * 页面快照与 UID 管理器类
  */
 export class SnapshotCollector {
@@ -82,7 +164,7 @@ export class SnapshotCollector {
   }
 
   /**
-   * 根据 uid 或 CSS 选择器解析页面上的存活 DOM 元素
+   * 根据 uid 或 CSS 选择器解析页面上的存活 DOM 元素（自动穿透开放 Shadow DOM）
    * @param {{ uid?: string, selector?: string }} target 定位参数
    * @returns {Element} 解析到的 DOM 元素
    */
@@ -93,7 +175,7 @@ export class SnapshotCollector {
       throw new Error(`Element uid "${uid}" is no longer on the page. Run chrome_snapshot again.`);
     }
     if (selector) {
-      const el = document.querySelector(selector);
+      const el = querySelectorDeep(selector, this.overlayHost);
       if (el) return el;
       throw new Error(`No element matched selector: ${selector}`);
     }
@@ -101,14 +183,18 @@ export class SnapshotCollector {
   }
 
   /**
-   * 查找页面内具备局部滚动能力且尺寸有效的容器
+   * 查找页面内具备局部滚动能力且尺寸有效的容器（兼容开放 Shadow DOM）
    * @param {number} [limit=12] 最大返回数量
    * @param {string} [prefix=""] 跨 iframe UID 前缀
    * @returns {Array<Record<string, any>>} 滚动容器描述列表
    */
   findScrollableContainers(limit = 12, prefix = "") {
     const containers = [];
-    const all = document.querySelectorAll("div, main, section, aside, ul, ol, table, tbody");
+    const all = querySelectorAllDeep(
+      document,
+      "div, main, section, aside, ul, ol, table, tbody",
+      this.overlayHost
+    );
     let idx = 0;
 
     for (const el of all) {
@@ -160,12 +246,17 @@ export class SnapshotCollector {
    * 补充采集非语义化但明显可点击的元素（`onclick` 或 `cursor: pointer` 独立控件/卡片），避免漏掉前端自定义假按钮
    * @param {Set<Element>} seen 已收录元素集合
    * @param {number} remaining 剩余可收录额度
+   * @param {boolean} [viewportOnly=false] 是否仅保留视口交集内元素
    * @returns {Array<{ el: Element, rect: DOMRect, clickable: boolean }>}
    */
-  collectPointerClickableCandidates(seen, remaining) {
+  collectPointerClickableCandidates(seen, remaining, viewportOnly = false) {
     if (remaining <= 0) return [];
     const results = [];
-    const nodes = document.querySelectorAll("[onclick], div, span, li, td, img, svg");
+    const nodes = querySelectorAllDeep(
+      document,
+      "[onclick], div, span, li, td, img, svg",
+      this.overlayHost
+    );
 
     for (const el of nodes) {
       if (results.length >= remaining) break;
@@ -174,18 +265,18 @@ export class SnapshotCollector {
         continue;
       }
 
-      const rect = el.getBoundingClientRect();
+      const vis = this.getVisibleRect(el);
+      if (!vis) continue;
+      const { rect, style } = vis;
+      if (viewportOnly && !intersectsViewport(rect)) continue;
+
       const hasOnClick = el.hasAttribute("onclick");
       if (!hasOnClick) {
         if (rect.width < 10 || rect.height < 10 || rect.width > 560 || rect.height > 220) {
           continue;
         }
+        if (style.cursor !== "pointer") continue;
       }
-
-      const vis = this.getVisibleRect(el);
-      if (!vis) continue;
-      const { style } = vis;
-      if (!hasOnClick && style.cursor !== "pointer") continue;
 
       // 避免把继承了父级 cursor:pointer 的子节点重复加入快照
       if (!hasOnClick && el.parentElement) {
@@ -252,15 +343,15 @@ export class SnapshotCollector {
   }
 
   /**
-   * 采集当前页面/frame 完整交互快照
-   * @param {{ maxElements?: number, includeText?: boolean, prefix?: string }} [options] 采集配置
+   * 采集当前页面/frame 完整交互快照（支持穿透开放 Shadow DOM 与可选视口裁剪）
+   * @param {{ maxElements?: number, includeText?: boolean, viewportOnly?: boolean, prefix?: string }} [options] 采集配置
    * @returns {Record<string, any>} 页面元数据、元素表、滚动容器表与文本摘要
    */
-  takeSnapshot({ maxElements = 180, includeText = true, prefix = "" } = {}) {
+  takeSnapshot({ maxElements = 180, includeText = true, viewportOnly = false, prefix = "" } = {}) {
     this.uidRegistry.clear();
 
     const combinedSelector = `${STANDARD_INTERACTIVE_SELECTOR},[class*='drag']:not([class*='dragon']),${DROP_TARGET_SELECTOR}`;
-    const candidates = document.querySelectorAll(combinedSelector);
+    const candidates = querySelectorAllDeep(document, combinedSelector, this.overlayHost);
 
     const elements = [];
     const seen = new Set();
@@ -271,6 +362,7 @@ export class SnapshotCollector {
       const vis = this.getVisibleRect(el);
       if (!vis) continue;
       const { rect, style } = vis;
+      if (viewportOnly && !intersectsViewport(rect)) continue;
 
       const isStandardInteractive = el.matches(STANDARD_INTERACTIVE_SELECTOR);
       const isGrabCursor =
@@ -283,28 +375,33 @@ export class SnapshotCollector {
       const localUid = `e${counter}`;
       this.uidRegistry.set(localUid, el);
 
-      elements.push(
-        this.buildElementItem(el, rect, `${prefix}${localUid}`, {
-          draggable: el.getAttribute("draggable") === "true" || isGrabCursor,
-          dropTarget: isDropTarget,
-        })
-      );
+      const item = this.buildElementItem(el, rect, `${prefix}${localUid}`, {
+        draggable: el.getAttribute("draggable") === "true" || isGrabCursor,
+        dropTarget: isDropTarget,
+      });
+      if (el.getRootNode() instanceof ShadowRoot) {
+        item.inShadowDom = true;
+      }
+      elements.push(item);
     }
 
     // 在剩余额度内补充非语义 cursor:pointer 控件
     const pointerExtras = this.collectPointerClickableCandidates(
       seen,
-      Math.min(40, Math.max(0, maxElements - elements.length))
+      Math.min(40, Math.max(0, maxElements - elements.length)),
+      viewportOnly
     );
     for (const extra of pointerExtras) {
       counter += 1;
       const localUid = `e${counter}`;
       this.uidRegistry.set(localUid, extra.el);
-      elements.push(
-        this.buildElementItem(extra.el, extra.rect, `${prefix}${localUid}`, {
-          clickable: true,
-        })
-      );
+      const item = this.buildElementItem(extra.el, extra.rect, `${prefix}${localUid}`, {
+        clickable: true,
+      });
+      if (extra.el.getRootNode() instanceof ShadowRoot) {
+        item.inShadowDom = true;
+      }
+      elements.push(item);
     }
 
     const scrollableContainers = this.findScrollableContainers(12, prefix);

@@ -691,6 +691,55 @@
     "canvas"
   ].join(",");
   var DROP_TARGET_SELECTOR = "[class*='drop-target'],[class*='dropzone'],[aria-dropeffect]";
+  function intersectsViewport(rect) {
+    return rect.bottom >= 0 && rect.right >= 0 && rect.top <= window.innerHeight && rect.left <= window.innerWidth;
+  }
+  function querySelectorAllDeep(root, selector, ignoreHost = null, out = []) {
+    if (!root || typeof root.querySelectorAll !== "function") return out;
+    try {
+      const direct = root.querySelectorAll(selector);
+      for (const el of direct) {
+        if (ignoreHost && (el === ignoreHost || ignoreHost.contains(el))) continue;
+        out.push(el);
+      }
+    } catch {
+    }
+    const walkerRoot = root instanceof Document ? root.documentElement : root;
+    if (!walkerRoot) return out;
+    const children = walkerRoot.querySelectorAll("*");
+    for (const host of children) {
+      if (ignoreHost && (host === ignoreHost || ignoreHost.contains(host))) continue;
+      if (host.shadowRoot) {
+        querySelectorAllDeep(host.shadowRoot, selector, ignoreHost, out);
+      }
+    }
+    return out;
+  }
+  function querySelectorDeep(selector, ignoreHost = null) {
+    if (!selector || typeof selector !== "string") return null;
+    if (selector.includes(">>>")) {
+      const parts = selector.split(">>>").map((s) => s.trim()).filter(Boolean);
+      let currentRoot = document;
+      let currentEl = null;
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        const searchRoot = currentEl?.shadowRoot || currentRoot;
+        currentEl = searchRoot?.querySelector(part) || null;
+        if (!currentEl) return null;
+        if (ignoreHost && (currentEl === ignoreHost || ignoreHost.contains(currentEl))) return null;
+        if (i < parts.length - 1) {
+          currentRoot = currentEl.shadowRoot || currentEl;
+        }
+      }
+      return currentEl;
+    }
+    const direct = document.querySelector(selector);
+    if (direct && (!ignoreHost || direct !== ignoreHost && !ignoreHost.contains(direct))) {
+      return direct;
+    }
+    const deepMatches = querySelectorAllDeep(document, selector, ignoreHost, []);
+    return deepMatches[0] || null;
+  }
   var SnapshotCollector = class {
     /**
      * 创建快照采集器实例
@@ -735,7 +784,7 @@
       );
     }
     /**
-     * 根据 uid 或 CSS 选择器解析页面上的存活 DOM 元素
+     * 根据 uid 或 CSS 选择器解析页面上的存活 DOM 元素（自动穿透开放 Shadow DOM）
      * @param {{ uid?: string, selector?: string }} target 定位参数
      * @returns {Element} 解析到的 DOM 元素
      */
@@ -746,21 +795,25 @@
         throw new Error(`Element uid "${uid}" is no longer on the page. Run chrome_snapshot again.`);
       }
       if (selector) {
-        const el = document.querySelector(selector);
+        const el = querySelectorDeep(selector, this.overlayHost);
         if (el) return el;
         throw new Error(`No element matched selector: ${selector}`);
       }
       throw new Error("Missing uid or selector.");
     }
     /**
-     * 查找页面内具备局部滚动能力且尺寸有效的容器
+     * 查找页面内具备局部滚动能力且尺寸有效的容器（兼容开放 Shadow DOM）
      * @param {number} [limit=12] 最大返回数量
      * @param {string} [prefix=""] 跨 iframe UID 前缀
      * @returns {Array<Record<string, any>>} 滚动容器描述列表
      */
     findScrollableContainers(limit = 12, prefix = "") {
       const containers = [];
-      const all = document.querySelectorAll("div, main, section, aside, ul, ol, table, tbody");
+      const all = querySelectorAllDeep(
+        document,
+        "div, main, section, aside, ul, ol, table, tbody",
+        this.overlayHost
+      );
       let idx = 0;
       for (const el of all) {
         if (containers.length >= limit) break;
@@ -804,29 +857,34 @@
      * 补充采集非语义化但明显可点击的元素（`onclick` 或 `cursor: pointer` 独立控件/卡片），避免漏掉前端自定义假按钮
      * @param {Set<Element>} seen 已收录元素集合
      * @param {number} remaining 剩余可收录额度
+     * @param {boolean} [viewportOnly=false] 是否仅保留视口交集内元素
      * @returns {Array<{ el: Element, rect: DOMRect, clickable: boolean }>}
      */
-    collectPointerClickableCandidates(seen, remaining) {
+    collectPointerClickableCandidates(seen, remaining, viewportOnly = false) {
       if (remaining <= 0) return [];
       const results = [];
-      const nodes = document.querySelectorAll("[onclick], div, span, li, td, img, svg");
+      const nodes = querySelectorAllDeep(
+        document,
+        "[onclick], div, span, li, td, img, svg",
+        this.overlayHost
+      );
       for (const el of nodes) {
         if (results.length >= remaining) break;
         if (seen.has(el)) continue;
         if (el.closest("a[href],button,[role='button'],[role='link'],[role='menuitem'],[role='tab']")) {
           continue;
         }
-        const rect = el.getBoundingClientRect();
+        const vis = this.getVisibleRect(el);
+        if (!vis) continue;
+        const { rect, style } = vis;
+        if (viewportOnly && !intersectsViewport(rect)) continue;
         const hasOnClick = el.hasAttribute("onclick");
         if (!hasOnClick) {
           if (rect.width < 10 || rect.height < 10 || rect.width > 560 || rect.height > 220) {
             continue;
           }
+          if (style.cursor !== "pointer") continue;
         }
-        const vis = this.getVisibleRect(el);
-        if (!vis) continue;
-        const { style } = vis;
-        if (!hasOnClick && style.cursor !== "pointer") continue;
         if (!hasOnClick && el.parentElement) {
           const parentStyle = window.getComputedStyle(el.parentElement);
           if (parentStyle.cursor === "pointer") continue;
@@ -885,14 +943,14 @@
       return item;
     }
     /**
-     * 采集当前页面/frame 完整交互快照
-     * @param {{ maxElements?: number, includeText?: boolean, prefix?: string }} [options] 采集配置
+     * 采集当前页面/frame 完整交互快照（支持穿透开放 Shadow DOM 与可选视口裁剪）
+     * @param {{ maxElements?: number, includeText?: boolean, viewportOnly?: boolean, prefix?: string }} [options] 采集配置
      * @returns {Record<string, any>} 页面元数据、元素表、滚动容器表与文本摘要
      */
-    takeSnapshot({ maxElements = 180, includeText = true, prefix = "" } = {}) {
+    takeSnapshot({ maxElements = 180, includeText = true, viewportOnly = false, prefix = "" } = {}) {
       this.uidRegistry.clear();
       const combinedSelector = `${STANDARD_INTERACTIVE_SELECTOR},[class*='drag']:not([class*='dragon']),${DROP_TARGET_SELECTOR}`;
-      const candidates = document.querySelectorAll(combinedSelector);
+      const candidates = querySelectorAllDeep(document, combinedSelector, this.overlayHost);
       const elements = [];
       const seen = /* @__PURE__ */ new Set();
       let counter = 0;
@@ -901,6 +959,7 @@
         const vis = this.getVisibleRect(el);
         if (!vis) continue;
         const { rect, style } = vis;
+        if (viewportOnly && !intersectsViewport(rect)) continue;
         const isStandardInteractive = el.matches(STANDARD_INTERACTIVE_SELECTOR);
         const isGrabCursor = style.cursor === "grab" || style.cursor === "grabbing" || style.cursor === "move";
         const isDropTarget = el.matches(DROP_TARGET_SELECTOR);
@@ -909,26 +968,31 @@
         counter += 1;
         const localUid = `e${counter}`;
         this.uidRegistry.set(localUid, el);
-        elements.push(
-          this.buildElementItem(el, rect, `${prefix}${localUid}`, {
-            draggable: el.getAttribute("draggable") === "true" || isGrabCursor,
-            dropTarget: isDropTarget
-          })
-        );
+        const item = this.buildElementItem(el, rect, `${prefix}${localUid}`, {
+          draggable: el.getAttribute("draggable") === "true" || isGrabCursor,
+          dropTarget: isDropTarget
+        });
+        if (el.getRootNode() instanceof ShadowRoot) {
+          item.inShadowDom = true;
+        }
+        elements.push(item);
       }
       const pointerExtras = this.collectPointerClickableCandidates(
         seen,
-        Math.min(40, Math.max(0, maxElements - elements.length))
+        Math.min(40, Math.max(0, maxElements - elements.length)),
+        viewportOnly
       );
       for (const extra of pointerExtras) {
         counter += 1;
         const localUid = `e${counter}`;
         this.uidRegistry.set(localUid, extra.el);
-        elements.push(
-          this.buildElementItem(extra.el, extra.rect, `${prefix}${localUid}`, {
-            clickable: true
-          })
-        );
+        const item = this.buildElementItem(extra.el, extra.rect, `${prefix}${localUid}`, {
+          clickable: true
+        });
+        if (extra.el.getRootNode() instanceof ShadowRoot) {
+          item.inShadowDom = true;
+        }
+        elements.push(item);
       }
       const scrollableContainers = this.findScrollableContainers(12, prefix);
       const result = {
@@ -1207,15 +1271,35 @@
       return { cx: 0, cy: 0, rect: null };
     }
     /**
-     * 解析点击目标并定位最终视口坐标
-     * @param {Record<string, any>} params 点击参数
+     * 校验目标元素文本是否命中高风险敏感关键词（在页面侧做最后一道兜底保护）
+     * @param {Element} el 目标元素
+     * @param {string[]} [keywords] 高风险关键词列表
+     */
+    assertNotSensitiveElement(el, keywords) {
+      if (!Array.isArray(keywords) || keywords.length === 0) return;
+      const text = (this.snapshot.getElementLabel(el) || "").toLowerCase();
+      if (!text) return;
+      for (const kw of keywords) {
+        if (text.includes(kw)) {
+          const err = new Error(`__SENSITIVE_MATCH__:${kw}`);
+          throw err;
+        }
+      }
+    }
+    /**
+     * 解析点击/悬停目标并定位最终视口坐标
+     * @param {Record<string, any>} params 目标参数
      * @returns {Promise<{ el: Element, cx: number, cy: number, label: string }>}
      */
     async resolveClickPoint(params) {
       if (params.uid || params.selector) {
         const el = this.snapshot.resolveTarget(params);
+        if (Array.isArray(params.__sensitiveKeywords)) {
+          this.assertNotSensitiveElement(el, params.__sensitiveKeywords);
+        }
         const label = params.label || this.snapshot.getElementLabel(el);
-        const badge = `${params.doubleClick || params.clickCount === 2 ? "DBLCLICK" : "CLICK"} \xB7 ${label}`;
+        const badgePrefix = params.hover ? "HOVER" : params.doubleClick || params.clickCount === 2 ? "DBLCLICK" : "CLICK";
+        const badge = `${badgePrefix} \xB7 ${label}`;
         const { cx, cy } = await this.focusAndHighlight(
           el,
           badge,
@@ -1228,11 +1312,15 @@
         const cx = params.x;
         const cy = params.y;
         const el = document.elementFromPoint(cx, cy) || document.body;
-        const label = params.label || `${this.snapshot.getElementLabel(el)} (${Math.round(cx)},${Math.round(cy)})`;
-        if (el && el !== document.body) {
-          this.hud.highlightElement(el, `CLICK \xB7 ${label}`);
+        if (el && Array.isArray(params.__sensitiveKeywords)) {
+          this.assertNotSensitiveElement(el, params.__sensitiveKeywords);
         }
-        this.hud.moveCursorTo(cx, cy, `CLICK \xB7 ${label}`);
+        const label = params.label || `${this.snapshot.getElementLabel(el)} (${Math.round(cx)},${Math.round(cy)})`;
+        const badgePrefix = params.hover ? "HOVER" : "CLICK";
+        if (el && el !== document.body) {
+          this.hud.highlightElement(el, `${badgePrefix} \xB7 ${label}`);
+        }
+        this.hud.moveCursorTo(cx, cy, `${badgePrefix} \xB7 ${label}`);
         if (!this.inBatchMode) await sleep(12);
         return { el, cx, cy, label };
       }
@@ -1373,6 +1461,26 @@
       };
       this.registerAction("click", (params) => clickHandler(params, false));
       this.registerAction("double_click", (params) => clickHandler(params, true));
+      this.registerAction("hover", async (params) => {
+        const { el, cx, cy, label } = await this.resolveClickPoint({ ...params, hover: true });
+        el.dispatchEvent(new PointerEvent("pointerover", makePointerEventInit(cx, cy)));
+        el.dispatchEvent(new MouseEvent("mouseover", makeMouseEventInit(cx, cy)));
+        el.dispatchEvent(
+          new PointerEvent("pointerenter", { ...makePointerEventInit(cx, cy), bubbles: false })
+        );
+        el.dispatchEvent(
+          new MouseEvent("mouseenter", { ...makeMouseEventInit(cx, cy), bubbles: false })
+        );
+        el.dispatchEvent(new PointerEvent("pointermove", makePointerEventInit(cx, cy)));
+        el.dispatchEvent(new MouseEvent("mousemove", makeMouseEventInit(cx, cy)));
+        return {
+          hovered: true,
+          label,
+          tag: el.tagName.toLowerCase(),
+          clientX: Math.round(cx * 100) / 100,
+          clientY: Math.round(cy * 100) / 100
+        };
+      });
       this.registerAction("prepare_drag", (params) => {
         const { sourceEl, targetEl, sx, sy, tx, ty } = this.resolveDragEndpoints(params);
         this.hud.moveCursorTo(
@@ -1636,16 +1744,33 @@
       });
       this.registerAction("wait", async (params) => {
         const timeoutMs = params.ms ?? 8e3;
-        if (!params.text && !params.selector) {
+        const hasCondition = Boolean(params.text || params.selector || params.urlIncludes);
+        if (!hasCondition) {
           await sleep(timeoutMs);
           return { waitedMs: timeoutMs, url: location.href };
         }
+        const waitHidden = Boolean(params.hidden);
         const checkMatch = () => {
-          if (params.selector && document.querySelector(params.selector)) {
-            return { matched: "selector", selector: params.selector, url: location.href };
+          if (params.urlIncludes) {
+            const hitUrl = location.href.includes(params.urlIncludes);
+            if (waitHidden ? !hitUrl : hitUrl) {
+              return { matched: "urlIncludes", urlIncludes: params.urlIncludes, hidden: waitHidden, url: location.href };
+            }
+            return null;
           }
-          if (params.text && (document.body?.innerText || "").includes(params.text)) {
-            return { matched: "text", text: params.text, url: location.href };
+          if (params.selector) {
+            const matchedEl = querySelectorDeep(params.selector, this.snapshot.overlayHost);
+            const visibleExists = Boolean(matchedEl && this.snapshot.getVisibleRect(matchedEl));
+            if (waitHidden ? !visibleExists : Boolean(matchedEl)) {
+              return { matched: "selector", selector: params.selector, hidden: waitHidden, url: location.href };
+            }
+            return null;
+          }
+          if (params.text) {
+            const hasText = (document.body?.innerText || "").includes(params.text);
+            if (waitHidden ? !hasText : hasText) {
+              return { matched: "text", text: params.text, hidden: waitHidden, url: location.href };
+            }
           }
           return null;
         };
@@ -1656,7 +1781,12 @@
           let observer = null;
           let fallbackTimer = null;
           let deadlineTimer = null;
+          let throttleTimer = null;
           const cleanup = () => {
+            if (throttleTimer) {
+              clearTimeout(throttleTimer);
+              throttleTimer = null;
+            }
             if (observer) {
               observer.disconnect();
               observer = null;
@@ -1679,27 +1809,41 @@
               resolve(hit);
             }
           };
-          const root = document.documentElement || document.body;
-          if (root) {
-            observer = new MutationObserver(tryResolve);
-            observer.observe(root, {
-              childList: true,
-              subtree: true,
-              attributes: true,
-              characterData: true
-            });
+          const scheduleCheck = () => {
+            if (settled || throttleTimer) return;
+            throttleTimer = setTimeout(() => {
+              throttleTimer = null;
+              tryResolve();
+            }, 30);
+          };
+          if (!params.urlIncludes) {
+            const root = document.documentElement || document.body;
+            if (root) {
+              observer = new MutationObserver(scheduleCheck);
+              observer.observe(root, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                characterData: true
+              });
+            }
           }
-          fallbackTimer = setInterval(tryResolve, 50);
+          fallbackTimer = setInterval(tryResolve, 60);
           deadlineTimer = setTimeout(() => {
             if (settled) return;
             settled = true;
             cleanup();
-            reject(new Error(`Timed out waiting for ${params.selector || params.text}`));
+            const condName = params.selector || params.text || params.urlIncludes;
+            reject(
+              new Error(
+                `Timed out waiting for ${waitHidden ? "disappearance of " : ""}${condName}`
+              )
+            );
           }, timeoutMs);
         });
       });
       this.registerAction("get_text", (params) => {
-        const target = params.selector ? document.querySelector(params.selector) : document.body;
+        const target = params.selector ? querySelectorDeep(params.selector, this.snapshot.overlayHost) : document.body;
         if (!target) {
           throw new Error(`No element matched selector: ${params.selector}`);
         }
@@ -1764,10 +1908,29 @@
       });
       this.registerAction("get_iframe_offset", (params) => {
         const targetUrl = String(params.frameUrl || "");
+        const stripHash = (u) => {
+          const idx = u.indexOf("#");
+          return idx === -1 ? u : u.slice(0, idx);
+        };
+        const normTarget = stripHash(targetUrl);
         const iframes = document.querySelectorAll("iframe, frame");
         for (const frame of iframes) {
-          const src = frame.src || frame.getAttribute("src") || "";
-          if (targetUrl && (src === targetUrl || targetUrl.startsWith(src))) {
+          try {
+            const cwHref = frame.contentWindow?.location?.href;
+            if (cwHref && normTarget && stripHash(cwHref) === normTarget) {
+              const rect = frame.getBoundingClientRect();
+              return { x: Math.round(rect.left), y: Math.round(rect.top) };
+            }
+          } catch {
+          }
+          const rawSrc = frame.getAttribute("src") || frame.src || "";
+          let resolvedSrc = rawSrc;
+          try {
+            if (rawSrc) resolvedSrc = new URL(rawSrc, location.href).href;
+          } catch {
+          }
+          const normSrc = stripHash(resolvedSrc);
+          if (normTarget && normSrc && (normSrc === normTarget || normTarget.startsWith(normSrc) || normSrc.startsWith(normTarget))) {
             const rect = frame.getBoundingClientRect();
             return { x: Math.round(rect.left), y: Math.round(rect.top) };
           }
