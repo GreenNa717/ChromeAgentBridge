@@ -450,21 +450,41 @@ namespace ChromeAgentBridgeTray
             };
         }
 
+        /// <summary>读取当前本机共享鉴权 Token</summary>
+        public string ReadLocalBridgeToken()
+        {
+            return ProcessRunner.LoadLocalBridgeToken();
+        }
+
+        /// <summary>获取本机鉴权 Token 存储路径</summary>
+        public string GetBridgeTokenPath()
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return Path.Combine(localAppData, "ChromeAgentBridge", "bridge-token");
+        }
+
         /// <summary>
-        /// 启动延迟替换并重启当前运行中的托盘可执行文件（在退出托盘前调用）
+        /// 等待当前托盘 PID 退出并释放文件锁后，原子替换可执行文件并重新启动
         /// </summary>
         public void ScheduleSelfExeSwapAndRestart(string pendingExePath, string currentExePath)
         {
             if (string.IsNullOrEmpty(pendingExePath) || !File.Exists(pendingExePath)) return;
-            string script = string.Format(
-                "/c ping -n 2 127.0.0.1 >nul & move /y \"{0}\" \"{1}\" >nul & \"{1}\" --register-shortcut & start \"\" \"{1}\"",
-                pendingExePath,
-                currentExePath
+            int currentPid = Process.GetCurrentProcess().Id;
+            string escapedPending = pendingExePath.Replace("'", "''");
+            string escapedTarget = currentExePath.Replace("'", "''");
+            string psScript = string.Format(
+                "Wait-Process -Id {0} -Timeout 12 -ErrorAction SilentlyContinue; " +
+                "for ($i = 0; $i -lt 10; $i++) {{ try {{ Move-Item -LiteralPath '{1}' -Destination '{2}' -Force; break }} catch {{ Start-Sleep -Milliseconds 200 }} }}; " +
+                "& '{2}' --register-shortcut; Start-Process -FilePath '{2}'",
+                currentPid,
+                escapedPending,
+                escapedTarget
             );
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
             Process.Start(new ProcessStartInfo
             {
-                FileName = "cmd.exe",
-                Arguments = script,
+                FileName = "powershell.exe",
+                Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded,
                 WorkingDirectory = _projectRoot,
                 UseShellExecute = false,
                 CreateNoWindow = true,

@@ -26,6 +26,7 @@ namespace ChromeAgentBridgeTray
         private TextBox _portInput;
         private Button _applyPortBtn;
         private Button _themeToggleBtn;
+        private Button _copyTokenBtn;
         private Panel _updateCard;
         private Label _updateStatusLabel;
         private Button _checkUpdateBtn;
@@ -77,7 +78,7 @@ namespace ChromeAgentBridgeTray
         private void InitializeLayout()
         {
             Text = "ChromeAgentBridge";
-            ClientSize = new Size(S(430), S(650));
+            ClientSize = new Size(S(430), S(682));
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -118,11 +119,11 @@ namespace ChromeAgentBridgeTray
             _headerCard.Controls.Add(_activeTabLabel);
             Controls.Add(_headerCard);
 
-            // 2. 端口与主题同步卡片
-            _configCard = CreateCard(pad, S(146), cardWidth, S(108));
+            // 2. 端口、主题与配对密钥卡片
+            _configCard = CreateCard(pad, S(146), cardWidth, S(138));
             _portTitleLabel = new Label
             {
-                Text = "本地端口与外观同步（切换主题同步至浏览器扩展）",
+                Text = "本地端口、外观同步与扩展配对密钥",
                 Font = ThemePalette.LabelFont,
                 TextAlign = ContentAlignment.MiddleCenter,
                 Location = new Point(S(14), S(12)),
@@ -132,31 +133,35 @@ namespace ChromeAgentBridgeTray
             {
                 Text = _config.Port.ToString(),
                 TextAlign = HorizontalAlignment.Center,
-                Location = new Point(S(20), S(44)),
+                Location = new Point(S(20), S(42)),
                 Size = new Size(S(112), S(28)),
             };
-            _applyPortBtn = CreateFlatButton("保存端口", S(144), S(42), S(104), S(32));
+            _applyPortBtn = CreateFlatButton("保存端口", S(144), S(40), S(104), S(32));
             _applyPortBtn.Click += (s, e) => ApplyPort();
 
             _themeToggleBtn = CreateFlatButton(
                 _config.Theme == "light" ? "切到深色" : "切到浅色",
                 S(260),
-                S(42),
+                S(40),
                 S(110),
                 S(32)
             );
             _themeToggleBtn.Click += (s, e) => ToggleTheme();
 
+            _copyTokenBtn = CreateFlatButton("复制本机配对密钥 (Bridge Token)", S(20), S(86), cardWidth - S(40), S(34));
+            _copyTokenBtn.Click += (s, e) => CopyBridgeToken();
+
             _configCard.Controls.Add(_portTitleLabel);
             _configCard.Controls.Add(_portInput);
             _configCard.Controls.Add(_applyPortBtn);
             _configCard.Controls.Add(_themeToggleBtn);
+            _configCard.Controls.Add(_copyTokenBtn);
             Controls.Add(_configCard);
 
             int halfW = (cardWidth - S(48)) / 2;
 
             // 3. 自动更新检测卡片
-            _updateCard = CreateCard(pad, S(268), cardWidth, S(96));
+            _updateCard = CreateCard(pad, S(298), cardWidth, S(96));
             _updateStatusLabel = new Label
             {
                 Text = string.Format("当前版本 v{0} · 正在检测更新...", _manager.ReadLocalPackageVersion()),
@@ -179,7 +184,7 @@ namespace ChromeAgentBridgeTray
             Controls.Add(_updateCard);
 
             // 4. 操作按钮区卡片
-            _actionCard = CreateCard(pad, S(378), cardWidth, S(216));
+            _actionCard = CreateCard(pad, S(408), cardWidth, S(216));
 
             _toggleDaemonBtn = CreateFlatButton("启动守护", S(18), S(18), halfW, S(36));
             _toggleDaemonBtn.Click += (s, e) => ToggleDaemon();
@@ -242,7 +247,7 @@ namespace ChromeAgentBridgeTray
                 Text = "关闭窗口默认隐藏到系统托盘；可在 Windows 搜索输入 ChromeAgentBridge 唤出",
                 Font = ThemePalette.LabelFont,
                 TextAlign = ContentAlignment.MiddleCenter,
-                Location = new Point(pad, S(606)),
+                Location = new Point(pad, S(636)),
                 Size = new Size(cardWidth, S(30)),
             };
             Controls.Add(_hintLabel);
@@ -366,6 +371,30 @@ namespace ChromeAgentBridgeTray
             {
                 MessageBox.Show(ex.Message, "设置开机自启失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+        }
+
+        private void CopyBridgeToken()
+        {
+            string token = _manager.ReadLocalBridgeToken();
+            if (string.IsNullOrEmpty(token))
+            {
+                MessageBox.Show(
+                    this,
+                    "尚未生成本机配对密钥，请先启动一次守护服务或运行 npm run build。\n路径：" + _manager.GetBridgeTokenPath(),
+                    "未找到密钥",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information
+                );
+                return;
+            }
+            Clipboard.SetText(token);
+            MessageBox.Show(
+                this,
+                "已复制本机配对密钥到剪贴板！\n请打开浏览器扩展弹窗粘贴并点击「保存密钥」完成一次配对。",
+                "复制成功",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information
+            );
         }
 
         private void ApplyPort()

@@ -429,7 +429,7 @@ export class UpdateManager {
    */
   async detectUpdateScopes(fromCommit, toCommit) {
     if (!fromCommit || !toCommit || fromCommit === toCommit) {
-      return { rootDeps: false, mcpDeps: false, trayChanged: false };
+      return { rootDeps: false, mcpDeps: false, mcpChanged: false, trayChanged: false };
     }
     try {
       const diffRes = await runCommand(
@@ -441,10 +441,11 @@ export class UpdateManager {
       return {
         rootDeps: changedFiles.some((f) => f === "package.json" || f === "package-lock.json"),
         mcpDeps: changedFiles.some((f) => f === "mcp-server/package.json" || f === "mcp-server/package-lock.json"),
+        mcpChanged: changedFiles.some((f) => f.startsWith("mcp-server/") || f.startsWith("shared/")),
         trayChanged: changedFiles.some((f) => f.startsWith("desktop-tray/")),
       };
     } catch {
-      return { rootDeps: true, mcpDeps: true, trayChanged: true };
+      return { rootDeps: true, mcpDeps: true, mcpChanged: true, trayChanged: true };
     }
   }
 
@@ -480,9 +481,11 @@ export class UpdateManager {
     const changed = after.currentCommit !== before.currentCommit || after.currentVersion !== before.currentVersion;
     let exePendingRestart = false;
     let exePendingPath = "";
+    let mcpChanged = false;
 
     if (changed) {
       const scopes = await this.detectUpdateScopes(before.currentCommit, after.currentCommit);
+      mcpChanged = Boolean(scopes.mcpChanged);
       if (scopes.rootDeps) {
         await runCommand(NPM_BIN, ["install"], { cwd: this.projectRoot, timeoutMs: 60000, shell: true });
       }
@@ -492,12 +495,12 @@ export class UpdateManager {
 
       const buildScript = path.join(this.projectRoot, "scripts", "build.mjs");
       if (!scopes.trayChanged) {
-        await runCommand(process.execPath, [buildScript, "--js-only"], {
+        await runCommand(process.execPath, [buildScript, "--js-only", "--no-reload"], {
           cwd: this.projectRoot,
           timeoutMs: 60000,
         });
       } else if (options.skipExe) {
-        await runCommand(process.execPath, [buildScript, "--exe-pending"], {
+        await runCommand(process.execPath, [buildScript, "--exe-pending", "--no-reload"], {
           cwd: this.projectRoot,
           timeoutMs: 60000,
         });
@@ -505,13 +508,13 @@ export class UpdateManager {
         exePendingPath = path.join(this.projectRoot, "dist", "ChromeAgentBridge.exe.pending");
       } else {
         try {
-          await runCommand(process.execPath, [buildScript], {
+          await runCommand(process.execPath, [buildScript, "--no-reload"], {
             cwd: this.projectRoot,
             timeoutMs: 60000,
           });
         } catch {
           // 若主 exe 正在运行被锁，回退输出 .pending 镜像供重启自替换
-          await runCommand(process.execPath, [buildScript, "--exe-pending"], {
+          await runCommand(process.execPath, [buildScript, "--exe-pending", "--no-reload"], {
             cwd: this.projectRoot,
             timeoutMs: 60000,
           });
@@ -526,6 +529,8 @@ export class UpdateManager {
     return {
       ok: true,
       updated: changed,
+      mcpChanged,
+      hubRestartRequired: Boolean(changed && mcpChanged),
       exePendingRestart,
       exePendingPath,
       previousVersion: before.currentVersion,
@@ -535,7 +540,9 @@ export class UpdateManager {
       message: changed
         ? exePendingRestart
           ? `已更新到 v${after.currentVersion} (${after.currentCommitShort})，新版桌面端镜像已就绪，重启托盘即可自动生效。`
-          : `已更新到 v${after.currentVersion} (${after.currentCommitShort}) 并完成重建。`
+          : mcpChanged
+            ? `已更新到 v${after.currentVersion} (${after.currentCommitShort}) 并完成重建（后端已更新，建议重启托盘/MCP 服务）。`
+            : `已更新到 v${after.currentVersion} (${after.currentCommitShort}) 并完成重建。`
         : `当前已处于最新提交 (${after.currentCommitShort})，无需重复更新。`,
     };
   }

@@ -3,14 +3,15 @@
  *
  * 职责说明：
  * 1. 在当前用户私有应用数据目录生成并持久化高熵本地随机 Token（`bridge-token`）。
- * 2. 对 WebSocket 升级握手与本地 HTTP 控制请求强制实施“Origin 协议校验 + Token 常时对比”。
- * 3. 避免本地任意未授权进程通过 `127.0.0.1` 无鉴权操控浏览器或触发更新构建。
+ * 2. 对 WebSocket 与本地 HTTP 请求强制实施“Host 回环校验（防 DNS Rebinding）+ Origin 协议校验 + Token 常时对比”。
+ * 3. 禁止通过 URL 查询参数传递 Token，浏览器扩展通过 WebSocket 首帧 `auth` 完成鉴权。
  */
 
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isLoopbackHostname } from "../../../shared/semver.js";
 
 /**
  * 获取跨平台用户级桥接数据目录（Windows 使用 `%LOCALAPPDATA%\ChromeAgentBridge`）
@@ -55,6 +56,22 @@ export function ensureLocalBridgeToken() {
 }
 
 /**
+ * 校验 HTTP Host 请求头是否严格指向本机回环地址（防范 DNS Rebinding 攻击）
+ * @param {string | undefined} hostHeader 请求 Host 头
+ * @returns {boolean} 是否为合法回环 Host
+ */
+export function isLoopbackHostHeader(hostHeader) {
+  const raw = String(hostHeader || "").trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(`http://${raw}`);
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 判断 Origin 是否属于允许的桌面浏览器扩展协议
  * @param {string} origin HTTP Origin 头
  * @returns {boolean} 是否为扩展来源
@@ -68,21 +85,20 @@ export function isExtensionOrigin(origin) {
 }
 
 /**
- * 从请求头或查询参数提取桥接 Token（支持 Bearer、x-bridge-token 与 `?token=`）
+ * 仅从 HTTP 请求头提取桥接 Token（支持 `x-bridge-token` 与 `Authorization: Bearer`，严禁读取 URL 查询参数）
  * @param {import("node:http").IncomingMessage} req 请求对象
- * @param {URL} reqUrl 已解析 URL
  * @returns {string} 提取出的 Token
  */
-export function extractRequestToken(req, reqUrl) {
-  const headerToken = String(req.headers["x-bridge-token"] || "").trim();
+export function extractRequestToken(req) {
+  const headerToken = String(req?.headers?.["x-bridge-token"] || "").trim();
   if (headerToken) return headerToken;
 
-  const authHeader = String(req.headers.authorization || "").trim();
+  const authHeader = String(req?.headers?.authorization || "").trim();
   if (authHeader.toLowerCase().startsWith("bearer ")) {
     return authHeader.slice(7).trim();
   }
 
-  return String(reqUrl.searchParams.get("token") || "").trim();
+  return "";
 }
 
 /**
@@ -100,29 +116,45 @@ export function verifyBridgeToken(candidate, expected) {
 }
 
 /**
- * 校验 WebSocket 握手请求（结合 Role、Origin 与本地 Token）
+ * 校验 WebSocket 握手请求（结合 Host、Role、Origin 与本地 Token）
+ * 浏览器扩展因受限于 WebSocket API 无法自定义请求头，允许升级后在首帧 `auth` 完成鉴权。
  * @param {import("node:http").IncomingMessage} req HTTP 升级请求
  * @param {URL} reqUrl 请求 URL
  * @param {string} expectedToken 期望 Token
- * @returns {{ ok: boolean, status?: number, error?: string }} 鉴权结果
+ * @returns {{ ok: boolean, authenticated?: boolean, role?: string, status?: number, error?: string }} 鉴权结果
  */
 export function authorizeUpgradeRequest(req, reqUrl, expectedToken) {
-  const role = reqUrl.searchParams.get("role");
-  const origin = String(req.headers.origin || "").trim();
+  if (req?.headers?.host !== undefined && !isLoopbackHostHeader(req.headers.host)) {
+    return { ok: false, status: 403, error: "Forbidden non-loopback host" };
+  }
+
+  const role = reqUrl.searchParams.get("role") || "extension";
+  const origin = String(req?.headers?.origin || "").trim();
+  const headerToken = extractRequestToken(req);
 
   if (role === "mcp-peer") {
     if (origin !== "") {
       return { ok: false, status: 403, error: "Forbidden origin for MCP peer" };
     }
-  } else if (!origin || !isExtensionOrigin(origin)) {
+    if (!verifyBridgeToken(headerToken, expectedToken)) {
+      return { ok: false, status: 401, error: "Unauthorized bridge token" };
+    }
+    return { ok: true, role: "mcp-peer", authenticated: true };
+  }
+
+  if (!origin || !isExtensionOrigin(origin)) {
     return { ok: false, status: 403, error: "Forbidden or missing extension origin" };
   }
 
-  const token = extractRequestToken(req, reqUrl);
-  if (!verifyBridgeToken(token, expectedToken)) {
-    return { ok: false, status: 401, error: "Unauthorized bridge token" };
+  if (headerToken) {
+    if (!verifyBridgeToken(headerToken, expectedToken)) {
+      return { ok: false, status: 401, error: "Unauthorized bridge token" };
+    }
+    return { ok: true, role: "extension", authenticated: true };
   }
-  return { ok: true };
+
+  // 浏览器扩展首包鉴权模式：放行握手后必须于限定时间内在首帧完成 auth 校验
+  return { ok: true, role: "extension", authenticated: false };
 }
 
 /**
@@ -133,12 +165,16 @@ export function authorizeUpgradeRequest(req, reqUrl, expectedToken) {
  * @returns {{ ok: boolean, status?: number, error?: string, authenticated: boolean }} 鉴权结果
  */
 export function authorizeHttpRequest(req, reqUrl, expectedToken) {
-  const origin = String(req.headers.origin || "").trim();
+  if (req?.headers?.host !== undefined && !isLoopbackHostHeader(req.headers.host)) {
+    return { ok: false, authenticated: false, status: 403, error: "Forbidden non-loopback host" };
+  }
+
+  const origin = String(req?.headers?.origin || "").trim();
   if (origin && !isExtensionOrigin(origin)) {
     return { ok: false, authenticated: false, status: 403, error: "Forbidden origin" };
   }
 
-  const token = extractRequestToken(req, reqUrl);
+  const token = extractRequestToken(req);
   const authenticated = verifyBridgeToken(token, expectedToken);
 
   if (req.method === "GET" && reqUrl.pathname === "/health") {

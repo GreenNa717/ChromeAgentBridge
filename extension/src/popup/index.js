@@ -1,4 +1,3 @@
-import { LOCAL_BRIDGE_TOKEN } from "../config/local-token.js";
 import { compareSemver, isLoopbackUrl } from "../../../shared/semver.js";
 
 /**
@@ -22,6 +21,8 @@ class PopupController {
     this.statusMsgEl = document.getElementById("statusMsg");
     this.wsUrlInput = document.getElementById("wsUrlInput");
     this.saveWsBtn = document.getElementById("saveWsBtn");
+    this.tokenInput = document.getElementById("tokenInput");
+    this.saveTokenBtn = document.getElementById("saveTokenBtn");
     this.pauseBtn = document.getElementById("pauseBtn");
     this.hudBtn = document.getElementById("hudBtn");
     this.testHudBtn = document.getElementById("testHudBtn");
@@ -46,8 +47,8 @@ class PopupController {
     this.allowedTabsOnly = false;
     /** 最近一次更新检测快照 */
     this.latestUpdateInfo = null;
-    /** 本机桥接鉴权 Token（仅存于扩展特权环境，不下发页面内容脚本） */
-    this.bridgeToken = LOCAL_BRIDGE_TOKEN;
+    /** 本机桥接鉴权 Token（仅存于浏览器运行时 chrome.storage.local，绝不打入打包产物） */
+    this.bridgeToken = "";
     /** 存储变更防抖定时器 */
     this.storageSyncTimer = null;
 
@@ -245,6 +246,20 @@ class PopupController {
           )
       );
     });
+
+    if (this.saveTokenBtn && this.tokenInput) {
+      this.saveTokenBtn.addEventListener("click", () => {
+        const token = String(this.tokenInput.value || "").trim();
+        this.bridgeToken = token;
+        this.sendMessage({ type: "popup_update_bridge_token", token }, () => {
+          this.statusMsgEl.textContent = token ? "配对密钥已保存，正在连接..." : "已清空配对密钥";
+          setTimeout(
+            () => this.sendMessage({ type: "hud_get_state" }, (s) => this.render(s)),
+            400
+          );
+        });
+      });
+    }
 
     this.pauseBtn.addEventListener("click", () => {
       chrome.runtime.sendMessage({ type: "hud_toggle_pause" }, (s) => this.render(s));
@@ -463,6 +478,11 @@ class PopupController {
         this.updateStatusTextEl.textContent = result.message || "更新已完成！";
         if (this.applyUpdateBtn) this.applyUpdateBtn.hidden = true;
         if (this.dismissUpdateBtn) this.dismissUpdateBtn.hidden = true;
+        if (result.updated && !result.exePendingRestart) {
+          setTimeout(() => {
+            this.sendMessage({ type: "popup_reload_extension" });
+          }, 900);
+        }
       } else {
         this.updateStatusTextEl.textContent = result.error || "更新失败，请检查工作区状态";
       }
@@ -480,8 +500,12 @@ class PopupController {
    * @returns {Promise<void>}
    */
   async init() {
-    const stored = await chrome.storage.local.get(["wsUrl"]);
+    const stored = await chrome.storage.local.get(["wsUrl", "bridgeToken"]);
     if (stored.wsUrl) this.wsUrlInput.value = stored.wsUrl;
+    if (typeof stored.bridgeToken === "string" && stored.bridgeToken.trim()) {
+      this.bridgeToken = stored.bridgeToken.trim();
+      if (this.tokenInput) this.tokenInput.value = this.bridgeToken;
+    }
     chrome.runtime.sendMessage({ type: "hud_get_state" }, (s) => this.render(s));
     this.checkForUpdates(false);
   }

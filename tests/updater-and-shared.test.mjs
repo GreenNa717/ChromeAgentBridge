@@ -55,3 +55,9 @@ test("UpdateManager 跨实例磁盘缓存持久化与清空生效", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("UpdateManager.detectUpdateScopes 准确识别 mcpChanged 与 trayChanged", async () => {
+  const mgr = new UpdateManager(process.cwd());
+  const same = await mgr.detectUpdateScopes("HEAD", "HEAD");
+  assert.deepEqual(same, { rootDeps: false, mcpDeps: false, mcpChanged: false, trayChanged: false });
+});

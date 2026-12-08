@@ -1,10 +1,10 @@
 /**
- * 页面结构快照与元素索引模块（单次 O(N) 开放 Shadow DOM 穿透与零回流优化）
+ * 页面结构快照与元素索引模块（单次 Shadow DOM 遍历与样式缓存批处理）
  *
  * 职责说明：
- * 1. 单次遍历收集文档及所有开放 ShadowRoot，避免每层重复 `querySelectorAll("*")` 引发性能雪崩。
- * 2. 采集标准交互元素、可拖拽元素、放置目标区、轻量过滤后的非语义 `cursor: pointer` 假按钮及滚动容器。
- * 3. 在元素过滤与标签提取链路优先使用无回流属性/textContent 与父级样式缓存，减少 SPA 页面主线程卡顿。
+ * 1. 单次遍历收集文档及所有开放 ShadowRoot，并通过 NodeFilter 正确跳过 HUD 宿主子树。
+ * 2. 采集标准交互元素、可拖拽元素、放置目标区、轻量剪枝后的非语义 `cursor: pointer` 控件及滚动容器。
+ * 3. 在单轮快照期间缓存 `getBoundingClientRect` 与 `getComputedStyle`，并使用无回流 TextWalker 替代 `body.innerText`。
  */
 
 /** 标准语义交互元素选择器 */
@@ -57,10 +57,22 @@ function intersectsViewport(rect) {
 export function collectSearchRoots(startRoot, ignoreHost = null) {
   const roots = [];
   const queue = [startRoot];
+  let head = 0;
   const visitedRoots = new Set();
 
-  while (queue.length > 0) {
-    const root = queue.shift();
+  const filter = ignoreHost
+    ? {
+        acceptNode(node) {
+          if (node === ignoreHost || ignoreHost.contains(node)) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      }
+    : null;
+
+  while (head < queue.length) {
+    const root = queue[head++];
     if (!root || visitedRoots.has(root)) continue;
     visitedRoots.add(root);
     roots.push(root);
@@ -69,14 +81,10 @@ export function collectSearchRoots(startRoot, ignoreHost = null) {
     if (!walkerBase) continue;
 
     try {
-      const walker = document.createTreeWalker(walkerBase, NodeFilter.SHOW_ELEMENT);
+      const walker = document.createTreeWalker(walkerBase, NodeFilter.SHOW_ELEMENT, filter);
       let node = walker.currentNode;
       while (node) {
-        if (ignoreHost && (node === ignoreHost || ignoreHost.contains(node))) {
-          node = walker.nextSibling() || null;
-          continue;
-        }
-        if (node.shadowRoot && !visitedRoots.has(node.shadowRoot)) {
+        if ((!ignoreHost || (node !== ignoreHost && !ignoreHost.contains(node))) && node.shadowRoot && !visitedRoots.has(node.shadowRoot)) {
           queue.push(node.shadowRoot);
         }
         node = walker.nextNode();
@@ -166,6 +174,12 @@ export function querySelectorDeep(selector, ignoreHost = null) {
   return null;
 }
 
+const SKIP_TEXT_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
+const BLOCK_TEXT_TAGS = new Set([
+  "P", "DIV", "SECTION", "ARTICLE", "HEADER", "FOOTER", "MAIN", "ASIDE",
+  "LI", "TR", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE", "PRE",
+]);
+
 /**
  * 提取不含回流触发 (`innerText`) 的轻量规范化元素文本
  * @param {Element} el DOM 元素
@@ -176,6 +190,62 @@ function readCleanText(el, maxLen = 80) {
   const raw = el?.textContent || "";
   if (!raw) return "";
   return raw.replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+
+/**
+ * 基于 TreeWalker(SHOW_TEXT) 在不触发 `document.body.innerText` 全页重排的前提下提取可读文本摘要
+ * @param {Element | null} root 起始元素
+ * @param {Element | null} [ignoreHost=null] 忽略的 HUD 宿主节点
+ * @param {number} [maxLen=4000] 最大字符数
+ * @returns {string}
+ */
+export function extractVisibleTextWithoutReflow(root, ignoreHost = null, maxLen = 4000) {
+  if (!root || typeof document?.createTreeWalker !== "function") return "";
+  const chunks = [];
+  let totalLen = 0;
+  let lastBlock = null;
+
+  try {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (ignoreHost && (parent === ignoreHost || ignoreHost.contains(parent))) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        if (SKIP_TEXT_TAGS.has(parent.tagName)) return NodeFilter.FILTER_REJECT;
+        if (parent.closest?.("[hidden], [aria-hidden='true'], script, style, noscript, template")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+
+    let textNode = walker.nextNode();
+    while (textNode && totalLen < maxLen) {
+      const cleaned = (textNode.nodeValue || "").replace(/\s+/g, " ").trim();
+      if (cleaned) {
+        const blockParent = textNode.parentElement?.closest?.(
+          "p,div,section,article,header,footer,main,aside,li,tr,h1,h2,h3,h4,h5,h6,blockquote,pre"
+        ) || null;
+        if (chunks.length > 0 && blockParent && blockParent !== lastBlock && BLOCK_TEXT_TAGS.has(blockParent.tagName)) {
+          chunks.push("\n");
+          totalLen += 1;
+        } else if (chunks.length > 0) {
+          chunks.push(" ");
+          totalLen += 1;
+        }
+        lastBlock = blockParent;
+        chunks.push(cleaned);
+        totalLen += cleaned.length;
+      }
+      textNode = walker.nextNode();
+    }
+  } catch {
+    return (root.textContent || "").replace(/\s+/g, " ").trim().slice(0, maxLen);
+  }
+
+  return chunks.join("").replace(/\n{3,}/g, "\n\n").trim().slice(0, maxLen);
 }
 
 /**
@@ -191,6 +261,36 @@ export class SnapshotCollector {
     this.overlayHost = overlayHost || null;
     /** uid -> DOM Element 映射表 */
     this.uidRegistry = new Map();
+    /** 单轮快照样式缓存，减少重复 `getComputedStyle` 调用 */
+    this._styleCache = new WeakMap();
+    /** 单轮快照矩形缓存，减少重复 `getBoundingClientRect` 调用 */
+    this._rectCache = new WeakMap();
+  }
+
+  /** 重置单轮快照的样式与布局缓存 */
+  resetMeasureCaches() {
+    this._styleCache = new WeakMap();
+    this._rectCache = new WeakMap();
+  }
+
+  /** 读取并缓存计算样式 */
+  getCachedStyle(el) {
+    let style = this._styleCache.get(el);
+    if (!style) {
+      style = window.getComputedStyle(el);
+      this._styleCache.set(el, style);
+    }
+    return style;
+  }
+
+  /** 读取并缓存元素布局矩形 */
+  getCachedRect(el) {
+    let rect = this._rectCache.get(el);
+    if (!rect) {
+      rect = el.getBoundingClientRect();
+      this._rectCache.set(el, rect);
+    }
+    return rect;
   }
 
   /**
@@ -203,12 +303,12 @@ export class SnapshotCollector {
     if (this.overlayHost && (this.overlayHost.contains(el) || el === this.overlayHost)) {
       return null;
     }
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 1 || rect.height <= 1) return null;
-    const style = window.getComputedStyle(el);
+    const style = this.getCachedStyle(el);
     if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
       return null;
     }
+    const rect = this.getCachedRect(el);
+    if (rect.width <= 1 || rect.height <= 1) return null;
     return { rect, style };
   }
 
@@ -326,7 +426,6 @@ export class SnapshotCollector {
       [],
       searchRoots
     );
-    const parentCursorCache = new WeakMap();
 
     for (const el of nodes) {
       if (results.length >= remaining) break;
@@ -359,11 +458,7 @@ export class SnapshotCollector {
       }
 
       if (!hasOnClick && el.parentElement) {
-        let parentCursor = parentCursorCache.get(el.parentElement);
-        if (parentCursor === undefined) {
-          parentCursor = window.getComputedStyle(el.parentElement).cursor;
-          parentCursorCache.set(el.parentElement, parentCursor);
-        }
+        const parentCursor = this.getCachedStyle(el.parentElement).cursor;
         if (parentCursor === "pointer") continue;
       }
 
@@ -455,7 +550,7 @@ export class SnapshotCollector {
       if ("value" in el && typeof el.value === "string" && el.value) {
         compactItem.value = el.type === "password" ? "***" : el.value.slice(0, 60);
       }
-      if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
+      if (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
         compactItem.checked = Boolean(el.checked);
       } else if (el.hasAttribute("aria-checked")) {
         compactItem.checked = el.getAttribute("aria-checked") === "true";
@@ -494,7 +589,7 @@ export class SnapshotCollector {
     if ("value" in el && typeof el.value === "string" && el.value) {
       item.value = el.type === "password" ? "***" : el.value.slice(0, 60);
     }
-    if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
+    if (typeof HTMLInputElement !== "undefined" && el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
       item.checked = Boolean(el.checked);
     } else if (el.hasAttribute("aria-checked")) {
       item.checked = el.getAttribute("aria-checked") === "true";
@@ -530,9 +625,10 @@ export class SnapshotCollector {
     prefix = "",
   } = {}) {
     this.uidRegistry.clear();
+    this.resetMeasureCaches();
 
     const searchRoots = collectSearchRoots(document, this.overlayHost);
-    const combinedSelector = `${STANDARD_INTERACTIVE_SELECTOR},[class*='drag']:not([class*='dragon']),${DROP_TARGET_SELECTOR}`;
+    const combinedSelector = `${STANDARD_INTERACTIVE_SELECTOR},[data-draggable='true'],[aria-grabbed],${DROP_TARGET_SELECTOR}`;
     const candidates = querySelectorAllDeep(document, combinedSelector, this.overlayHost, [], searchRoots);
 
     const elements = [];
@@ -617,10 +713,7 @@ export class SnapshotCollector {
     };
 
     if (includeText) {
-      result.textExcerpt = (document.body?.innerText || "")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim()
-        .slice(0, 4000);
+      result.textExcerpt = extractVisibleTextWithoutReflow(document.body, this.overlayHost, 4000);
     }
 
     return result;

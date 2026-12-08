@@ -7,7 +7,11 @@
  * 3. 提供受保护域名匹配与高风险动作检测，并在用户点击继续后记录当前会话放行。
  */
 
-import { LOCAL_BRIDGE_TOKEN } from "../config/local-token.js";
+import {
+  HIGH_RISK_ZH_PHRASES,
+  matchSensitiveEvalCode,
+  matchSensitiveText,
+} from "../../../shared/guard-rules.js";
 
 /** 默认本地 WebSocket 服务地址 */
 export const DEFAULT_WS_URL = "ws://127.0.0.1:18923";
@@ -16,39 +20,16 @@ export const MAX_ACTION_LOGS = 15;
 /** 受保护标签页单次人工确认后的临时放行窗口（20 秒或消费后立即失效） */
 const PROTECTED_TAB_GRACE_MS = 20000;
 
-/** 触发高风险保护的关键词列表（支付、转账、确认授权、账号注销或永久删除） */
-export const HIGH_RISK_KEYWORDS = [
-  "立即支付",
-  "确认付款",
-  "支付订单",
-  "提交订单",
-  "去结算",
-  "确认转账",
-  "立即购买",
-  "确认提现",
-  "授权登录",
-  "注销账号",
-  "删除账号",
-  "永久删除",
-  "解绑",
-  "pay now",
-  "confirm payment",
-  "place order",
-  "submit order",
-  "checkout",
-  "purchase",
-  "delete account",
-  "remove account",
-  "authorize",
-  "revoke access",
-];
+/** 触发高风险保护的中文精确短语列表（向后兼容导出） */
+export const HIGH_RISK_KEYWORDS = HIGH_RISK_ZH_PHRASES;
 
 /** 扩展运行期内存状态对象 */
 export const runtimeState = {
   wsUrl: DEFAULT_WS_URL,
-  bridgeToken: LOCAL_BRIDGE_TOKEN,
+  bridgeToken: "",
   connected: false,
   paused: false,
+  lastPauseCategory: "",
   hudVisible: true,
   hudDock: "bottom",
   hudTheme: "dark",
@@ -86,6 +67,22 @@ export function isInjectableUrl(url) {
 }
 
 /**
+ * 规范化单条域名保护规则（支持纯域名、`*.domain.com` 或 URL 形式）
+ * @param {string} rawRule 原始规则
+ * @returns {string} 规范化小写域名
+ */
+function normalizeDomainRule(rawRule) {
+  let rule = String(rawRule || "").trim().toLowerCase();
+  if (!rule) return "";
+  if (rule.includes("://")) {
+    rule = extractHostname(rule);
+  } else {
+    rule = rule.replace(/^\*\./, "").split("/")[0].split(":")[0].trim();
+  }
+  return rule.replace(/^\.+|\.+$/g, "");
+}
+
+/**
  * 解析逗号或换行分隔的域名规则文本为规范化小写数组
  * @param {string} rawText 原始输入文本
  * @returns {string[]} 去重后的域名规则列表
@@ -94,7 +91,7 @@ export function parseDomainRules(rawText) {
   if (typeof rawText !== "string") return [];
   const items = rawText
     .split(/[\n,，;\s]+/)
-    .map((s) => s.trim().toLowerCase())
+    .map((s) => normalizeDomainRule(s))
     .filter(Boolean);
   return Array.from(new Set(items));
 }
@@ -115,15 +112,17 @@ export function extractHostname(url) {
 }
 
 /**
- * 判断当前标签页是否命中用户配置的受保护域名规则
+ * 判断当前标签页是否命中用户配置的受保护域名规则（严格按域名层级边界匹配，不做任意子串误匹配）
  * @param {string | undefined} url 标签页 URL
  * @returns {string | null} 命中的规则文本，未命中返回 null
  */
 export function findMatchedProtectedDomain(url) {
   const host = extractHostname(url);
   if (!host || runtimeState.protectedDomains.length === 0) return null;
-  for (const rule of runtimeState.protectedDomains) {
-    if (host === rule || host.endsWith(`.${rule}`) || host.includes(rule)) {
+  for (const rawRule of runtimeState.protectedDomains) {
+    const rule = normalizeDomainRule(rawRule);
+    if (!rule) continue;
+    if (host === rule || host.endsWith(`.${rule}`)) {
       return rule;
     }
   }
@@ -131,18 +130,23 @@ export function findMatchedProtectedDomain(url) {
 }
 
 /**
- * 检测文本中是否包含高风险不可逆操作关键词
+ * 检测文本中是否包含高风险不可逆操作关键词（中文短语 + 英文单词边界匹配）
  * @param {string} rawText 待检测文本
  * @returns {string | null} 命中的风险关键词，未命中返回 null
  */
 export function findSensitiveTextKeyword(rawText) {
   if (!runtimeState.guardSensitiveActions) return null;
-  const hay = String(rawText || "").toLowerCase();
-  if (!hay.trim()) return null;
-  for (const kw of HIGH_RISK_KEYWORDS) {
-    if (hay.includes(kw)) return kw;
-  }
-  return null;
+  return matchSensitiveText(rawText);
+}
+
+/**
+ * 检测 `evaluate` 表达式是否访问高危浏览器凭据或触发程序化提交等敏感模式
+ * @param {string} expression JS 表达式或代码块
+ * @returns {string | null} 命中的敏感模式标识，未命中返回 null
+ */
+export function findSensitiveEvalPattern(expression) {
+  if (!runtimeState.guardSensitiveActions) return null;
+  return matchSensitiveEvalCode(expression);
 }
 
 /**
@@ -165,6 +169,8 @@ export function findSensitiveActionKeyword(action, params, resolvedText = "") {
  * @returns {Promise<void>}
  */
 export async function approveCurrentTabAfterResume() {
+  const category = runtimeState.lastPauseCategory || "protected_domain";
+  runtimeState.lastPauseCategory = "";
   if (typeof runtimeState.lastControlledTabId !== "number") return;
   try {
     const tab = await chrome.tabs.get(runtimeState.lastControlledTabId);
@@ -172,6 +178,7 @@ export async function approveCurrentTabAfterResume() {
     if (host) {
       approvedProtectedTabs.set(tab.id, {
         host,
+        category,
         expiresAt: Date.now() + PROTECTED_TAB_GRACE_MS,
       });
     }
@@ -184,6 +191,7 @@ export async function approveCurrentTabAfterResume() {
  * 清除所有已记录的受保护域名临时放行状态
  */
 export function clearApprovedProtectedTabs() {
+  runtimeState.lastPauseCategory = "";
   approvedProtectedTabs.clear();
 }
 
@@ -199,15 +207,19 @@ export function consumeProtectedTabApproval(tabId) {
  * 检查某个标签页是否尚处于人工恢复后的临时放行窗口内
  * @param {number} tabId 标签页 ID
  * @param {string | undefined} url 当前 URL
+ * @param {string} [requiredCategory] 可选限定放行类别（如 `"sensitive_eval"`，防止跨动作类型串用放行额度）
  * @returns {boolean} 是否临时放行
  */
-export function isProtectedTabApproved(tabId, url) {
+export function isProtectedTabApproved(tabId, url, requiredCategory) {
   const host = extractHostname(url);
   if (!host) return false;
   const record = approvedProtectedTabs.get(tabId);
   if (!record || record.host !== host) return false;
   if (Date.now() > record.expiresAt) {
     approvedProtectedTabs.delete(tabId);
+    return false;
+  }
+  if (requiredCategory && record.category !== requiredCategory) {
     return false;
   }
   return true;
@@ -284,6 +296,7 @@ export function pushActionLog(state, text) {
 export function getHudSnapshot() {
   return {
     connected: runtimeState.connected,
+    hasBridgeToken: Boolean(runtimeState.bridgeToken),
     paused: runtimeState.paused,
     hudVisible: runtimeState.hudVisible,
     hudDock: runtimeState.hudDock,
@@ -355,6 +368,7 @@ export async function broadcastHudToActiveTabs() {
 export async function loadInitialState() {
   const stored = await chrome.storage.local.get([
     "wsUrl",
+    "bridgeToken",
     "paused",
     "hudVisible",
     "hudDock",
@@ -369,6 +383,9 @@ export async function loadInitialState() {
   ]);
   if (typeof stored.wsUrl === "string" && stored.wsUrl.trim()) {
     runtimeState.wsUrl = stored.wsUrl.trim();
+  }
+  if (typeof stored.bridgeToken === "string" && stored.bridgeToken.trim()) {
+    runtimeState.bridgeToken = stored.bridgeToken.trim();
   }
   if (typeof stored.paused === "boolean") {
     runtimeState.paused = stored.paused;
@@ -429,6 +446,7 @@ export async function persistAndBroadcastState() {
   }
   await chrome.storage.local.set({
     wsUrl: runtimeState.wsUrl,
+    bridgeToken: runtimeState.bridgeToken,
     connected: runtimeState.connected,
     paused: runtimeState.paused,
     hudVisible: runtimeState.hudVisible,

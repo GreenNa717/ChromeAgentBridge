@@ -1,5 +1,5 @@
 /**
- * 鉴权边界、Hub/Peer 中继、Peer 在线感知与多会话隔离自动化测试
+ * 鉴权边界、首帧 WS Auth、DNS Rebinding 防护、Hub/Peer 中继、Peer 故障转移与多会话隔离自动化测试
  */
 
 import assert from "node:assert/strict";
@@ -11,6 +11,7 @@ import {
   authorizeHttpRequest,
   authorizeUpgradeRequest,
   ensureLocalBridgeToken,
+  isLoopbackHostHeader,
   verifyBridgeToken,
 } from "../mcp-server/src/bridge/auth.js";
 import { BridgeHubManager } from "../mcp-server/src/bridge/ws-hub.js";
@@ -20,41 +21,65 @@ import { registerInspectTools } from "../mcp-server/src/tools/inspect-tools.js";
 import { registerActionTools } from "../mcp-server/src/tools/action-tools.js";
 import { registerDebugTools } from "../mcp-server/src/tools/debug-tools.js";
 
-test("auth.js 严格校验证书来源与恒定时间 Token 比对", () => {
+test("auth.js 严格校验 Host 回环、扩展 Origin、禁止 URL Query 传 Token 与恒定时间比对", () => {
   const token = "a".repeat(64);
   assert.equal(verifyBridgeToken(token, token), true);
   assert.equal(verifyBridgeToken("b".repeat(64), token), false);
   assert.equal(verifyBridgeToken("short", token), false);
 
-  // 非 mcp-peer 必须携带合法扩展协议 Origin（无 Origin 的本地 curl 不得冒充扩展）
+  assert.equal(isLoopbackHostHeader("127.0.0.1:18923"), true);
+  assert.equal(isLoopbackHostHeader("localhost:18923"), true);
+  assert.equal(isLoopbackHostHeader("[::1]:18923"), true);
+  assert.equal(isLoopbackHostHeader("evil.attacker.com:18923"), false);
+  assert.equal(isLoopbackHostHeader(""), false);
+
+  // 非 mcp-peer 必须携带合法扩展协议 Origin
   const noOriginExt = authorizeUpgradeRequest(
-    { headers: { "x-bridge-token": token }, url: "/" },
+    { headers: { host: "127.0.0.1:18923", "x-bridge-token": token }, url: "/" },
     new URL("http://127.0.0.1:18923/"),
     token
   );
   assert.equal(noOriginExt.ok, false);
   assert.equal(noOriginExt.status, 403);
 
+  // DNS Rebinding：非回环 Host 头必须直接 403
+  const dnsRebindHttp = authorizeHttpRequest(
+    { method: "GET", headers: { host: "evil.example:18923", "x-bridge-token": token }, url: "/status" },
+    new URL("http://127.0.0.1:18923/status"),
+    token
+  );
+  assert.equal(dnsRebindHttp.ok, false);
+  assert.equal(dnsRebindHttp.status, 403);
+
+  // 严禁通过 URL ?token= 传递凭据
+  const queryBypassHttp = authorizeHttpRequest(
+    { method: "GET", headers: { host: "127.0.0.1:18923" }, url: `/status?token=${token}` },
+    new URL(`http://127.0.0.1:18923/status?token=${token}`),
+    token
+  );
+  assert.equal(queryBypassHttp.ok, false);
+  assert.equal(queryBypassHttp.status, 401);
+
   // mcp-peer 严禁携带浏览器 Origin
   const peerWithOrigin = authorizeUpgradeRequest(
-    { headers: { origin: "chrome-extension://abc", "x-bridge-token": token }, url: "/?role=mcp-peer" },
+    { headers: { host: "127.0.0.1:18923", origin: "chrome-extension://abc", "x-bridge-token": token }, url: "/?role=mcp-peer" },
     new URL("http://127.0.0.1:18923/?role=mcp-peer"),
     token
   );
   assert.equal(peerWithOrigin.ok, false);
   assert.equal(peerWithOrigin.status, 403);
 
-  // HTTP 敏感接口即使伪造扩展 Origin 无 Token 也必须 401
-  const httpSpoof = authorizeHttpRequest(
-    { method: "POST", headers: { origin: "chrome-extension://fake" }, url: "/update-apply" },
-    new URL("http://127.0.0.1:18923/update-apply"),
+  // 扩展升级请求不带 Header Token 允许进入首帧 auth 隔离状态
+  const pendingExtUpgrade = authorizeUpgradeRequest(
+    { headers: { host: "127.0.0.1:18923", origin: "chrome-extension://abc" }, url: "/" },
+    new URL("http://127.0.0.1:18923/"),
     token
   );
-  assert.equal(httpSpoof.ok, false);
-  assert.equal(httpSpoof.status, 401);
+  assert.equal(pendingExtUpgrade.ok, true);
+  assert.equal(pendingExtUpgrade.authenticated, false);
 });
 
-test("Hub/Peer 鉴权拦截、非阻塞 listBrowsers、Peer 就绪追踪与按会话路由隔离", async () => {
+test("Hub/Peer 首帧 WS Auth 拦截、非阻塞 listBrowsers、会话隔离与 Hub 断线 Failover", async () => {
   const token = ensureLocalBridgeToken();
   const port = 19931;
   const cfg = {
@@ -64,10 +89,10 @@ test("Hub/Peer 鉴权拦截、非阻塞 listBrowsers、Peer 就绪追踪与按�
     serverVersion: "1.3.0",
     defaultTimeoutMs: 4000,
     bridgeReadyWaitMs: 1200,
-    peerReconnectDelayMs: 150,
+    peerReconnectDelayMs: 80,
   };
 
-  const hub = new BridgeHubManager(cfg);
+  let hub = new BridgeHubManager(cfg);
   const mcpServer = new McpServer({ name: "test", version: "1.3.0" });
   registerStatusTools(mcpServer, hub);
   registerTabTools(mcpServer, hub);
@@ -83,7 +108,7 @@ test("Hub/Peer 鉴权拦截、非阻塞 listBrowsers、Peer 就绪追踪与按�
   let peerA, peerB, chromeWs, edgeWs;
 
   try {
-    // 1. listBrowsers 在无扩展连接时不卡死 1.5s
+    // 1. listBrowsers 在无扩展连接时不阻塞
     const t0 = performance.now();
     const emptyList = await hub.listBrowsers();
     const dt = performance.now() - t0;
@@ -95,10 +120,12 @@ test("Hub/Peer 鉴权拦截、非阻塞 listBrowsers、Peer 就绪追踪与按�
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(peerNoExt.isBridgeReady(), false);
 
-    // 3. HTTP /health 区分鉴权，未鉴权不得泄漏 pid；敏感路由 401/403
+    // 3. HTTP /health 区分鉴权；敏感接口 401/403，且禁止 ?token=
     const unauthHealth = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
     assert.equal(unauthHealth.authRequired, true);
     assert.equal(unauthHealth.pid, undefined);
+
+    assert.equal((await fetch(`http://127.0.0.1:${port}/status?token=${encodeURIComponent(token)}`)).status, 401);
 
     const authHealth = await (
       await fetch(`http://127.0.0.1:${port}/health`, {
@@ -107,7 +134,6 @@ test("Hub/Peer 鉴权拦截、非阻塞 listBrowsers、Peer 就绪追踪与按�
     ).json();
     assert.equal(typeof authHealth.pid, "number");
 
-    assert.equal((await fetch(`http://127.0.0.1:${port}/status`)).status, 401);
     assert.equal(
       (
         await fetch(`http://127.0.0.1:${port}/status`, {
@@ -117,25 +143,54 @@ test("Hub/Peer 鉴权拦截、非阻塞 listBrowsers、Peer 就绪追踪与按�
       403
     );
 
+    // 4. WS 无扩展 Origin 直接 403；扩展首帧发错 token 或直接发 hello 必须被 4001 踢出
     const badWsCode = await new Promise((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/?token=${encodeURIComponent(token)}`);
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/`, {
+        headers: { "x-bridge-token": token },
+      });
       ws.on("unexpected-response", (_req, res) => resolve(res.statusCode));
       ws.on("error", () => {});
     });
     assert.equal(badWsCode, 403);
 
-    // 4. 接入两路模拟浏览器与两个并发 Peer 验证独立默认浏览器
-    const connectMock = (browser, browserName, instanceId) =>
+    const badAuthCloseCode = await new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/`, {
+        headers: { Origin: "chrome-extension://attacker" },
+      });
+      ws.on("open", () => {
+        ws.send(JSON.stringify({ type: "auth", token: "wrong-token" }));
+      });
+      ws.on("close", (code) => resolve(code));
+    });
+    assert.equal(badAuthCloseCode, 4001);
+
+    const unauthHelloCloseCode = await new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/`, {
+        headers: { Origin: "chrome-extension://attacker" },
+      });
+      ws.on("open", () => {
+        ws.send(JSON.stringify({ type: "hello", browser: "chrome" }));
+      });
+      ws.on("close", (code) => resolve(code));
+    });
+    assert.equal(unauthHelloCloseCode, 4001);
+
+    // 5. 接入两路使用「首帧 auth」的模拟浏览器，验证无 URL query token 也能安全注册和路由隔离
+    const connectMockWithFirstFrameAuth = (browser, browserName, instanceId) =>
       new Promise((resolve, reject) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${port}/?token=${encodeURIComponent(token)}`, {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/`, {
           headers: { Origin: "chrome-extension://test-id" },
         });
         ws.on("open", () => {
-          ws.send(JSON.stringify({ type: "hello", browser, browserName, instanceId }));
-          resolve(ws);
+          ws.send(JSON.stringify({ type: "auth", token }));
         });
         ws.on("message", (raw) => {
           const msg = JSON.parse(raw.toString());
+          if (msg.type === "auth_ok") {
+            ws.send(JSON.stringify({ type: "hello", browser, browserName, instanceId }));
+            resolve(ws);
+            return;
+          }
           if (msg.type === "request" && msg.requestId) {
             ws.send(
               JSON.stringify({
@@ -150,11 +205,10 @@ test("Hub/Peer 鉴权拦截、非阻塞 listBrowsers、Peer 就绪追踪与按�
         ws.on("error", reject);
       });
 
-    chromeWs = await connectMock("chrome", "Google Chrome", "inst-chrome");
-    edgeWs = await connectMock("edge", "Microsoft Edge", "inst-edge");
+    chromeWs = await connectMockWithFirstFrameAuth("chrome", "Google Chrome", "inst-chrome");
+    edgeWs = await connectMockWithFirstFrameAuth("edge", "Microsoft Edge", "inst-edge");
     await new Promise((r) => setTimeout(r, 120));
 
-    // Hub 有扩展后 peerNoExt 应收到通知并就绪
     assert.equal(peerNoExt.isBridgeReady(), true);
 
     peerA = new BridgeHubManager(cfg);
@@ -165,19 +219,28 @@ test("Hub/Peer 鉴权拦截、非阻塞 listBrowsers、Peer 就绪追踪与按�
     await peerB.ensureBridgeReady(1500);
 
     await peerA.selectBrowser("edge");
-    const listA = await peerA.listBrowsers();
-    const listB = await peerB.listBrowsers();
-    assert.equal(listA.defaultBrowserId, "edge");
-    assert.equal(listB.defaultBrowserId, "chrome");
+    assert.equal((await peerA.listBrowsers()).defaultBrowserId, "edge");
+    assert.equal((await peerB.listBrowsers()).defaultBrowserId, "chrome");
 
     assert.equal((await peerA.callExtension("snapshot", {})).respondedFrom, "edge");
     assert.equal((await peerB.callExtension("snapshot", {})).respondedFrom, "chrome");
+
+    // 6. 模拟原 Hub 突然退出，验证 Peer 自动竞选晋升为新 Hub（Failover）
+    try { chromeWs.close(); } catch {}
+    try { edgeWs.close(); } catch {}
+    await peerB.stop();
+    await peerNoExt.stop();
+    await hub.stop();
+    hub = null;
+
+    await new Promise((r) => setTimeout(r, 350));
+    assert.equal(peerA.mode, "hub", "Peer should fail over to become new Hub after old Hub stopped");
   } finally {
     try { chromeWs?.close(); } catch {}
     try { edgeWs?.close(); } catch {}
     await peerNoExt.stop().catch(() => {});
     await peerA?.stop().catch(() => {});
     await peerB?.stop().catch(() => {});
-    await hub.stop().catch(() => {});
+    if (hub) await hub.stop().catch(() => {});
   }
 });

@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import { BRIDGE_CONFIG } from "../config/constants.js";
-import { authorizeUpgradeRequest, ensureLocalBridgeToken } from "./auth.js";
+import { authorizeUpgradeRequest, ensureLocalBridgeToken, verifyBridgeToken } from "./auth.js";
 import { BrowserRegistry } from "./browser-registry.js";
 import { handleHubHttpRequest } from "./http-routes.js";
 import { UpdateManager } from "./updater.js";
@@ -125,18 +125,18 @@ export class BridgeHubManager {
         return;
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
-        wss.emit("connection", ws, req, reqUrl);
+        wss.emit("connection", ws, req, reqUrl, auth);
       });
     });
 
-    wss.on("connection", (ws, req, reqUrl) => {
+    wss.on("connection", (ws, req, reqUrl, auth) => {
       const urlObj = reqUrl || new URL(req.url || "/", `http://${this.config.host}:${this.config.port}`);
       const role = urlObj.searchParams.get("role");
       if (role === "mcp-peer") {
         const peerSessionId = urlObj.searchParams.get("sessionId") || `peer-${crypto.randomUUID()}`;
         this.handlePeerConnection(ws, peerSessionId);
       } else {
-        this.handleExtensionConnection(ws, req);
+        this.handleExtensionConnection(ws, req, Boolean(auth?.authenticated));
       }
     });
 
@@ -231,6 +231,7 @@ export class BridgeHubManager {
     }
     if (this.httpServer) {
       try {
+        this.httpServer.closeAllConnections?.();
         this.httpServer.close();
       } catch {
         // 忽略关闭异常
@@ -281,30 +282,99 @@ export class BridgeHubManager {
   }
 
   /**
-   * 处理浏览器扩展连入 WebSocket
+   * 激活已通过本地 Token 鉴权的浏览器扩展连接并写入注册表
+   * @param {WebSocket} ws 扩展 Socket
+   * @param {string} origin 扩展来源 Origin
+   */
+  activateExtensionConnection(ws, origin) {
+    const initial = this.registry.registerPendingSocket(ws, origin);
+    this.clientConnectedAt = initial.connectedAt;
+    this.lastHeartbeatAt = initial.lastHeartbeatAt;
+    console.error(`[chrome-agent-bridge] 浏览器扩展已连接 [${initial.browserId}]: ${initial.connectedAt}`);
+    this.notifyReady();
+    this.broadcastExtensionsStateToPeers();
+  }
+
+  /**
+   * 处理浏览器扩展连入 WebSocket（未在握手头附带 Token 时强制要求首帧 `auth` 完成校验）
    * @param {WebSocket} ws 扩展 Socket
    * @param {http.IncomingMessage} [req] 握手请求
+   * @param {boolean} [preAuthenticated=false] 升级阶段是否已通过请求头 Token 校验
    */
-  handleExtensionConnection(ws, req) {
+  handleExtensionConnection(ws, req, preAuthenticated = false) {
     const origin = String(req?.headers?.origin || "").trim();
-    const initial = this.registry.registerPendingSocket(ws, origin);
+    let authenticated = Boolean(preAuthenticated);
+    let authTimer = null;
 
     ws.isAlive = true;
     ws.on("pong", () => {
       ws.isAlive = true;
     });
 
-    this.clientConnectedAt = initial.connectedAt;
-    this.lastHeartbeatAt = initial.lastHeartbeatAt;
-    console.error(`[chrome-agent-bridge] 浏览器扩展已连接 [${initial.browserId}]: ${initial.connectedAt}`);
-    this.notifyReady();
-    this.broadcastExtensionsStateToPeers();
+    if (authenticated) {
+      this.activateExtensionConnection(ws, origin);
+    } else {
+      authTimer = setTimeout(() => {
+        authTimer = null;
+        if (authenticated) return;
+        try {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "auth_error", error: "Authentication timeout" }));
+          }
+          ws.close(4001, "Authentication timeout");
+        } catch {
+          // 忽略关闭异常
+        }
+      }, 2500);
+    }
 
     ws.on("message", (raw) => {
       let msg;
       try {
         msg = JSON.parse(raw.toString());
       } catch {
+        return;
+      }
+
+      if (!authenticated) {
+        if (msg?.type !== "auth") {
+          if (authTimer) {
+            clearTimeout(authTimer);
+            authTimer = null;
+          }
+          try {
+            ws.send(JSON.stringify({ type: "auth_error", error: "Unauthorized: auth frame required first" }));
+            ws.close(4001, "Unauthorized");
+          } catch {
+            // 忽略异常
+          }
+          return;
+        }
+
+        const candidate = String(msg.token || "").trim();
+        if (!verifyBridgeToken(candidate, this.bridgeToken)) {
+          if (authTimer) {
+            clearTimeout(authTimer);
+            authTimer = null;
+          }
+          try {
+            ws.send(JSON.stringify({ type: "auth_error", error: "Invalid bridge token" }));
+            ws.close(4001, "Unauthorized");
+          } catch {
+            // 忽略异常
+          }
+          return;
+        }
+
+        if (authTimer) {
+          clearTimeout(authTimer);
+          authTimer = null;
+        }
+        authenticated = true;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "auth_ok" }));
+        }
+        this.activateExtensionConnection(ws, origin);
         return;
       }
 
@@ -355,6 +425,11 @@ export class BridgeHubManager {
     });
 
     ws.on("close", () => {
+      if (authTimer) {
+        clearTimeout(authTimer);
+        authTimer = null;
+      }
+      if (!authenticated) return;
       const closedId = this.registry.removeSocket(ws);
       if (!closedId) return;
       console.error(`[chrome-agent-bridge] 浏览器扩展已断开 [${closedId}]`);

@@ -57,10 +57,14 @@
   </section>
 
   <section class="card">
-    <div class="label">本地 MCP WebSocket 地址</div>
+    <div class="label">本地 MCP WebSocket 地址与配对密钥</div>
     <div class="row">
       <input id="wsUrlInput" type="text" value="ws://127.0.0.1:18923" />
       <button id="saveWsBtn" class="primary" type="button">连接</button>
+    </div>
+    <div class="row">
+      <input id="tokenInput" type="password" placeholder="粘贴本机 bridge-token（托盘可一键复制）" autocomplete="off" />
+      <button id="saveTokenBtn" type="button">保存密钥</button>
     </div>
   </section>
 

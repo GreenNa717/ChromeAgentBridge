@@ -14,26 +14,19 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { ensureLocalBridgeToken } from "../mcp-server/src/bridge/auth.js";
+import { ensureLocalBridgeToken, getBridgeTokenPath } from "../mcp-server/src/bridge/auth.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
 const BRIDGE_PORT = Number.parseInt(process.env.CHROME_BRIDGE_PORT || "18923", 10);
 
 /**
- * 同步本机鉴权 Token 到扩展构建配置文件（该文件受 `.gitignore` 忽略，不入库）
- * @returns {string} 本机共享鉴权 Token
+ * 确保本机共享鉴权 Token 已生成于用户私有数据目录（绝不写入扩展源码或编译产物）
+ * @returns {string} 本地 Token 文件路径
  */
-function syncExtensionLocalToken() {
-  const token = ensureLocalBridgeToken();
-  const configDir = path.join(ROOT_DIR, "extension", "src", "config");
-  fs.mkdirSync(configDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(configDir, "local-token.js"),
-    `/** 本机自动生成的局部鉴权 Token（不提交至 Git） */\nexport const LOCAL_BRIDGE_TOKEN = ${JSON.stringify(token)};\n`,
-    "utf8"
-  );
-  return token;
+function ensureLocalTokenReady() {
+  ensureLocalBridgeToken();
+  return getBridgeTokenPath();
 }
 
 /** 解析命令行开关 */
@@ -49,7 +42,8 @@ const noReload = args.has("--no-reload");
  */
 async function buildJsBundles() {
   const t0 = performance.now();
-  syncExtensionLocalToken();
+  const tokenPath = ensureLocalTokenReady();
+  console.log(`[build] 本机鉴权 Token 就绪（仅存于用户目录: ${tokenPath}，不打入扩展产物）`);
 
   await Promise.all([
     // 后端 MCP Server（保留外部 node_modules 引用以保持产物精简）

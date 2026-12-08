@@ -17,6 +17,7 @@ import {
   networkBuffers,
   networkEnabledTabs,
   pendingDialogs,
+  resolveCdpFrameContextId,
   touchDebuggerActivity,
 } from "./cdp-core.js";
 
@@ -160,6 +161,98 @@ export async function handleNetworkTool(tabId, params = {}) {
 }
 
 /**
+ * 注入目标页面 `MAIN` 世界执行的安全求值与递归序列化函数（同时供 `chrome.scripting` 与 CDP `Runtime.evaluate` 复用）
+ * @param {string} code JS 表达式或多语句函数体
+ * @param {boolean} shouldAwait 是否等待 Promise
+ * @returns {Promise<{ ok: boolean, value?: any, error?: string }>}
+ */
+async function safeEvaluateInPage(code, shouldAwait) {
+  const serializeValue = (val, seen = new WeakSet(), depth = 0) => {
+    if (val === undefined || val === null) return null;
+    const t = typeof val;
+    if (t === "boolean" || t === "string") return val;
+    if (t === "number") return Number.isFinite(val) ? val : String(val);
+    if (t === "bigint") return `${val}n`;
+    if (t === "symbol") return String(val);
+    if (t === "function") return `[Function: ${val.name || "anonymous"}]`;
+    if (depth >= 8) return "[MaxDepth]";
+
+    if (typeof Node !== "undefined" && val instanceof Node) {
+      if (val instanceof Element) {
+        const idPart = val.id ? `#${val.id}` : "";
+        const clsPart =
+          typeof val.className === "string" && val.className.trim()
+            ? `.${val.className.trim().split(/\s+/).slice(0, 2).join(".")}`
+            : "";
+        return `[Element <${val.tagName.toLowerCase()}${idPart}${clsPart}>]`;
+      }
+      return `[Node ${val.nodeName}]`;
+    }
+
+    if (val instanceof Date) return Number.isNaN(val.getTime()) ? "Invalid Date" : val.toISOString();
+    if (val instanceof RegExp) return val.toString();
+    if (val instanceof Error) return { name: val.name, message: val.message };
+
+    if (seen.has(val)) return "[Circular]";
+    seen.add(val);
+
+    if (Array.isArray(val)) {
+      return val.slice(0, 200).map((item) => serializeValue(item, seen, depth + 1));
+    }
+    if (ArrayBuffer.isView(val)) {
+      return Array.from(val).slice(0, 200);
+    }
+    if (val instanceof Set) {
+      return Array.from(val).slice(0, 200).map((item) => serializeValue(item, seen, depth + 1));
+    }
+    if (val instanceof Map) {
+      const obj = {};
+      let count = 0;
+      for (const [k, v] of val.entries()) {
+        if (count >= 100) break;
+        obj[String(k)] = serializeValue(v, seen, depth + 1);
+        count += 1;
+      }
+      return obj;
+    }
+
+    const out = {};
+    const keys = Object.keys(val);
+    for (let i = 0; i < keys.length && i < 150; i += 1) {
+      const k = keys[i];
+      try {
+        out[k] = serializeValue(val[k], seen, depth + 1);
+      } catch (err) {
+        out[k] = `[Unreadable: ${err?.message || "error"}]`;
+      }
+    }
+    return out;
+  };
+
+  try {
+    let fn;
+    try {
+      // 优先尝试作为表达式解析并直接返回求值结果；多语句代码块自动回退为函数体执行
+      fn = new Function(`return (${code});`);
+    } catch (syntaxErr) {
+      if (syntaxErr instanceof SyntaxError) {
+        fn = new Function(code);
+      } else {
+        throw syntaxErr;
+      }
+    }
+
+    let val = fn();
+    if (shouldAwait && val && typeof val.then === "function") {
+      val = await val;
+    }
+    return { ok: true, value: serializeValue(val) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
  * 在页面 MAIN 世界安全执行 JS 表达式或多语句代码块
  * 支持单表达式（隐式 return）、多语句函数体、`BigInt` / 循环引用 / Map / Set / DOM 节点摘要序列化
  * @param {number} tabId 标签页 ID
@@ -175,12 +268,18 @@ export async function handleEvaluateTool(tabId, frameId, params = {}) {
   const awaitPromise = params.awaitPromise ?? true;
 
   if (params.trusted) {
-    await ensureDebugger(tabId, false);
-    const res = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-      expression: expr,
-      awaitPromise,
+    await ensureDebugger(tabId, frameId > 0);
+    const contextId = await resolveCdpFrameContextId(tabId, frameId);
+    const wrappedExpr = `(${safeEvaluateInPage.toString()})(${JSON.stringify(expr)}, ${Boolean(awaitPromise)})`;
+    const evalParams = {
+      expression: wrappedExpr,
+      awaitPromise: true,
       returnByValue: true,
-    });
+    };
+    if (typeof contextId === "number") {
+      evalParams.contextId = contextId;
+    }
+    const res = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", evalParams);
     touchDebuggerActivity(tabId);
     if (res?.exceptionDetails) {
       const errText =
@@ -189,101 +288,23 @@ export async function handleEvaluateTool(tabId, frameId, params = {}) {
         "Evaluation failed";
       throw new Error(errText);
     }
+    const payload = res?.result?.value;
+    if (!payload || typeof payload !== "object") {
+      throw new Error("Failed to evaluate trusted expression in target page.");
+    }
+    if (!payload.ok) {
+      throw new Error(payload.error || "Evaluation failed");
+    }
     return {
       tabId,
       frameId,
       trusted: true,
-      value: res?.result?.value,
-      type: res?.result?.type,
+      value: payload.value,
+      type: typeof payload.value,
     };
   }
 
   const target = frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
-  const evalFunc = async (code, shouldAwait) => {
-    const serializeValue = (val, seen = new WeakSet(), depth = 0) => {
-      if (val === undefined || val === null) return null;
-      const t = typeof val;
-      if (t === "boolean" || t === "string") return val;
-      if (t === "number") return Number.isFinite(val) ? val : String(val);
-      if (t === "bigint") return `${val}n`;
-      if (t === "symbol") return String(val);
-      if (t === "function") return `[Function: ${val.name || "anonymous"}]`;
-      if (depth >= 8) return "[MaxDepth]";
-
-      if (typeof Node !== "undefined" && val instanceof Node) {
-        if (val instanceof Element) {
-          const idPart = val.id ? `#${val.id}` : "";
-          const clsPart =
-            typeof val.className === "string" && val.className.trim()
-              ? `.${val.className.trim().split(/\s+/).slice(0, 2).join(".")}`
-              : "";
-          return `[Element <${val.tagName.toLowerCase()}${idPart}${clsPart}>]`;
-        }
-        return `[Node ${val.nodeName}]`;
-      }
-
-      if (val instanceof Date) return Number.isNaN(val.getTime()) ? "Invalid Date" : val.toISOString();
-      if (val instanceof RegExp) return val.toString();
-      if (val instanceof Error) return { name: val.name, message: val.message };
-
-      if (seen.has(val)) return "[Circular]";
-      seen.add(val);
-
-      if (Array.isArray(val)) {
-        return val.slice(0, 200).map((item) => serializeValue(item, seen, depth + 1));
-      }
-      if (ArrayBuffer.isView(val)) {
-        return Array.from(val).slice(0, 200);
-      }
-      if (val instanceof Set) {
-        return Array.from(val).slice(0, 200).map((item) => serializeValue(item, seen, depth + 1));
-      }
-      if (val instanceof Map) {
-        const obj = {};
-        let count = 0;
-        for (const [k, v] of val.entries()) {
-          if (count >= 100) break;
-          obj[String(k)] = serializeValue(v, seen, depth + 1);
-          count += 1;
-        }
-        return obj;
-      }
-
-      const out = {};
-      const keys = Object.keys(val);
-      for (let i = 0; i < keys.length && i < 150; i += 1) {
-        const k = keys[i];
-        try {
-          out[k] = serializeValue(val[k], seen, depth + 1);
-        } catch (err) {
-          out[k] = `[Unreadable: ${err?.message || "error"}]`;
-        }
-      }
-      return out;
-    };
-
-    try {
-      let fn;
-      try {
-        // 优先尝试作为表达式解析并直接返回求值结果；多语句代码块自动回退为函数体执行
-        fn = new Function(`return (${code});`);
-      } catch (syntaxErr) {
-        if (syntaxErr instanceof SyntaxError) {
-          fn = new Function(code);
-        } else {
-          throw syntaxErr;
-        }
-      }
-
-      let val = fn();
-      if (shouldAwait && val && typeof val.then === "function") {
-        val = await val;
-      }
-      return { ok: true, value: serializeValue(val) };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  };
 
   let execResults;
   try {
@@ -291,7 +312,7 @@ export async function handleEvaluateTool(tabId, frameId, params = {}) {
       target,
       world: "MAIN",
       args: [expr, awaitPromise],
-      func: evalFunc,
+      func: safeEvaluateInPage,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -299,7 +320,7 @@ export async function handleEvaluateTool(tabId, frameId, params = {}) {
       execResults = await chrome.scripting.executeScript({
         target,
         args: [expr, awaitPromise],
-        func: evalFunc,
+        func: safeEvaluateInPage,
       });
     } else {
       throw err;

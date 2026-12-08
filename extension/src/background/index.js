@@ -205,6 +205,34 @@ const MESSAGE_HANDLERS = {
     return false;
   },
 
+  /** 保存本机配对鉴权 Token 到扩展运行时存储并重连 */
+  popup_update_bridge_token(msg, sendResponse) {
+    const nextToken = String(msg.token || "").trim();
+    runtimeState.bridgeToken = nextToken;
+    persistAndBroadcastState().then(() => {
+      wsClient.reconnectNow();
+      sendResponse({ ok: true, hasBridgeToken: Boolean(nextToken) });
+    });
+    return true;
+  },
+
+  /** 触发当前扩展热重载（用于更新构建完成后的平滑切换） */
+  popup_reload_extension(_msg, sendResponse) {
+    chrome.storage.local
+      .set({
+        pendingReloadState: {
+          refreshTabs: true,
+          targetTabId: runtimeState.lastControlledTabId,
+          requestedAt: Date.now(),
+        },
+      })
+      .then(() => {
+        sendResponse({ ok: true });
+        setTimeout(() => chrome.runtime.reload(), 80);
+      });
+    return true;
+  },
+
   /** 手动触发重连 */
   popup_reconnect(_msg, sendResponse) {
     wsClient.reconnectNow();

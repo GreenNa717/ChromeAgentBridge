@@ -129,7 +129,8 @@ body {
   gap: var(--space-sm);
 }
 
-input[type="text"] {
+input[type="text"],
+input[type="password"] {
   flex: 1;
   min-width: 0;
   background: var(--bg);
@@ -142,7 +143,8 @@ input[type="text"] {
   outline: none;
 }
 
-input[type="text"]:focus {
+input[type="text"]:focus,
+input[type="password"]:focus {
   border-color: var(--accent);
 }
 

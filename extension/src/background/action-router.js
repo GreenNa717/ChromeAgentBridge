@@ -8,7 +8,6 @@
 
 import {
   runtimeState,
-  HIGH_RISK_KEYWORDS,
   isInjectableUrl,
   pushActionLog,
   getHudSnapshot,
@@ -421,7 +420,7 @@ async function handleBatchAction(params) {
           runtimeState.guardSensitiveActions &&
           (cur.action === "click" || cur.action === "double_click")
         ) {
-          normalized.localParams.__sensitiveKeywords = HIGH_RISK_KEYWORDS;
+          normalized.localParams.__checkSensitive = true;
         }
         chunk.push({ index: i, action: cur.action, params: normalized.localParams });
         i += 1;
@@ -611,7 +610,7 @@ export async function handleAction(action, params) {
 
       const { frameId, localParams } = normalizeFrameParams(params);
       if (runtimeState.guardSensitiveActions && (action === "click" || action === "double_click")) {
-        localParams.__sensitiveKeywords = HIGH_RISK_KEYWORDS;
+        localParams.__checkSensitive = true;
       }
 
       const logState = action === "set_status" ? params.state || "working" : "working";

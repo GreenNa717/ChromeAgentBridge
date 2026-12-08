@@ -14,7 +14,7 @@ import {
   persistAndBroadcastState,
   findMatchedProtectedDomain,
   findSensitiveActionKeyword,
-  findSensitiveTextKeyword,
+  findSensitiveEvalPattern,
   isProtectedTabApproved,
   authorizeTab,
   revokeTabAuthorization,
@@ -384,6 +384,7 @@ export async function enforceNavigationUrlProtection(targetUrl, tabId = null) {
     return;
   }
   runtimeState.paused = true;
+  runtimeState.lastPauseCategory = "protected_domain";
   pushActionLog("waiting_user", `受保护站点导航 (${matchedDomain})，已暂停等待人工确认`);
   await persistAndBroadcastState();
   throw new Error(
@@ -398,6 +399,9 @@ export async function enforceNavigationUrlProtection(targetUrl, tabId = null) {
  */
 export async function triggerSensitivePause(riskKeyword) {
   runtimeState.paused = true;
+  runtimeState.lastPauseCategory = String(riskKeyword || "").startsWith("evaluate:")
+    ? "sensitive_eval"
+    : "sensitive_action";
   pushActionLog("waiting_user", `检测到高风险操作 (${riskKeyword})，等待人工确认`);
   await persistAndBroadcastState();
   throw new Error(
@@ -420,6 +424,7 @@ export async function enforceProtectionGuard(tab, action, params) {
   const matchedDomain = findMatchedProtectedDomain(tab?.url);
   if (matchedDomain && !isProtectedTabApproved(tab.id, tab.url)) {
     runtimeState.paused = true;
+    runtimeState.lastPauseCategory = "protected_domain";
     pushActionLog("waiting_user", `受保护站点 (${matchedDomain})，已暂停等待人工确认`);
     await persistAndBroadcastState();
     throw new Error(
@@ -428,9 +433,9 @@ export async function enforceProtectionGuard(tab, action, params) {
   }
 
   if (action === "evaluate" && runtimeState.guardSensitiveActions) {
-    const exprKeyword = findSensitiveTextKeyword(params?.expression || "");
-    if (exprKeyword && !isProtectedTabApproved(tab.id, tab.url)) {
-      await triggerSensitivePause(`evaluate:${exprKeyword}`);
+    const evalRisk = findSensitiveEvalPattern(params?.expression || "");
+    if (evalRisk && !isProtectedTabApproved(tab.id, tab.url, "sensitive_eval")) {
+      await triggerSensitivePause(`evaluate:${evalRisk}`);
     }
     return;
   }

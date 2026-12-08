@@ -4,9 +4,9 @@
 
 - **多浏览器并发直连**：同一端口（`127.0.0.1:18923`）支持多个浏览器同时在线、互不挤下线；可通过 `chrome_list_browsers` / `chrome_select_browser` 切换默认目标，或在任意工具传 `browser: "edge"` / `"chrome"` / `"firefox"` 跨浏览器直达。
 - **零侵入直连日常浏览器**：无需开启 `chrome://inspect/#remote-debugging`，直接复用日常浏览器的全部登录态与 Cookie，不抢占宿主桌面鼠标键盘焦点。
-- **Hub / Peer 多会话隔离与本地鉴权**：多路 MCP 会话携带独立 `sessionId` 复用本地 Hub，各会话私有的默认浏览器选择互不串扰；WebSocket 握手与所有敏感 HTTP 控制接口（`/status`、`/control`、`/update-check`、`/update-apply`、`/shutdown`）均强制校验扩展协议 `Origin` 与用户目录随机 Token（`%LOCALAPPDATA%\ChromeAgentBridge\bridge-token`），拦截未授权本地进程越权访问。
+- **Hub / Peer 多会话隔离与本地鉴权**：多路 MCP 会话携带独立 `sessionId` 复用本地 Hub，各会话私有的默认浏览器选择互不串扰；本地 HTTP 与 WebSocket 服务强制校验回环 `Host`（防 DNS Rebinding）与扩展协议 `Origin`，严禁 URL Query 传参，浏览器扩展通过首帧 `auth` 完成与 `%LOCALAPPDATA%\ChromeAgentBridge\bridge-token` 的常时比对（构建产物绝不内嵌明文密钥）。
 - **跨 iframe 与 Shadow DOM 穿透**：自动并发采集顶层与多层嵌套 iframe（`f<frameId>_e1`）及开放 Shadow DOM（支持 `host >>> inner` 语法）内的交互元素与滚动容器。
-- **页面内简洁可视化与多重安全护栏**：提供虚拟光标、实线定位框、可自定义主题与强调色的停靠状态栏（HUD），支持受保护域名、高风险操作自动暂停确认、**标签页白名单隔离与 `ChromeBridge` 分组标识**，以及一键人工接管。
+- **页面内简洁可视化与多重安全护栏**：提供虚拟光标、实线定位框、可自定义主题与强调色的停靠状态栏（HUD），支持精确域名边界保护、高风险操作（中文短语 + 英文词边界与 `evaluate` 高危 API 模式）暂停确认、**按拦截类别隔离的临时放行**、**标签页白名单隔离与 `ChromeBridge` 分组标识**，以及一键人工接管。
 - **Windows 搜索与托盘守护**：构建生成的 `dist/ChromeAgentBridge.exe` 自动注册到 Windows 开始菜单（可在 Windows 搜索直接搜到 `ChromeAgentBridge`），支持后台守护、异步状态刷新、开机静默自启、关闭隐藏到托盘及完全退出。
 - **GitHub 自动更新检测与确认提示**：Windows 托盘启动与扩展弹窗打开时自动对比本地版本/提交与 GitHub 最新分支状态；发现新版本时展示提示并询问用户是否立即更新，确认后自动执行 `git pull --ff-only` 与全量重构建（无未提交修改保护）。
 
@@ -38,11 +38,11 @@ ChromeAgentBridge/
 │  └─ src/
 │     ├─ storage/state-store.js
 │     ├─ background/          # cdp-core / cdp-actions / cdp-inspect / tab-guard / action-router
-│     ├─ content/             # hud / snapshot (O(N) Shadow DOM) / dom-actions / dom-events / dom-drag
+│     ├─ content/             # hud / snapshot (单次 Shadow DOM 与无 innerText 提取) / dom-actions / dom-events / dom-drag
 │     └─ popup/               # 扩展弹窗控制界面
 ├─ desktop-tray/              # 原生轻量 Windows 托盘程序 C# 源码（ProcessRunner / BridgeProcessManager / MainForm）
-├─ shared/                    # 前后端共享工具（Semver 比对与本机回环 URL 校验）
-├─ tests/                     # 基于 node:test 的自动化回归测试套
+├─ shared/                    # 前后端共享工具（Semver 比对、回环 URL 校验与高风险关键词/代码模式规则）
+├─ tests/                     # 基于 node:test 的自动化回归测试套（auth/hub/failover/guards/snapshot-dom/updater）
 └─ scripts/build.mjs          # 一键编译（需在首次克隆后运行以生成 dist/ 与本地 Token）
 ```
 
@@ -102,7 +102,7 @@ ChromeAgentBridge/
 | --- | --- |
 | `chrome_console` | 启用/读取/清空/关闭页面 Console 与未捕获异常缓冲区（支持按级别过滤） |
 | `chrome_network` | 启用/读取/清空/关闭页面 HTTP/XHR/Fetch 请求观测（支持 `urlIncludes` 与 `failedOnly`） |
-| `chrome_evaluate` | 在页面 `MAIN` 世界执行 JS 表达式（默认通过 `chrome.scripting` 不弹调试横幅，可选 `trusted: true`） |
+| `chrome_evaluate` | 在页面 `MAIN` 世界执行 JS 表达式或多语句（默认通过 `chrome.scripting` 不弹调试横幅；强 CSP 站点或跨 iframe 严格求值可传 `trusted: true` 走 CDP，统一支持 `BigInt`/循环引用/`Map`/`Set` 安全序列化） |
 
 ## 构建与使用
 
@@ -115,13 +115,14 @@ ChromeAgentBridge/
    npm test
    npm run build
    ```
-   > 构建脚本会自动生成本机共享鉴权 Token 并写入扩展配置；若后续仅修改 JS 或 C# 源码，可分别执行 `npm run build:js` 或 `npm run build:exe`。
+   > 构建脚本会确保本机用户目录下已生成高熵鉴权 Token（绝不写入扩展源码或编译产物）；若后续仅修改 JS 或 C# 源码，可分别执行 `npm run build:js` 或 `npm run build:exe`。
 
-2. **加载浏览器扩展（按内核二选一或同时加载）**：
+2. **加载浏览器扩展并完成一次本地配对（按内核二选一或同时加载）**：
    - **Chromium 系浏览器（Chrome / Microsoft Edge / Brave / Opera / Vivaldi 等）**：
      打开 `chrome://extensions/`（Edge 为 `edge://extensions/`、Brave 为 `brave://extensions/`）→ 开启 **开发者模式** → **加载已解压的扩展程序**，选择 `extension/` 目录。
    - **Mozilla Firefox（112+）**：
      打开 `about:debugging#/runtime/this-firefox` → **临时载入附加组件**，选择构建生成的 `dist/firefox-extension/manifest.json`（注：Firefox 原生不提供 `chrome.debugger` 接口，普通 DOM 交互、截图与 JS 求值完全可用，CDP 专属功能如 `trusted: true`、无选框文件直传、`console`/`network` 监听与 `fullPage` 长截图仅在 Chromium 系浏览器可用）。
+   - **首次本地配对**：打开桌面托盘点击「**复制本机配对密钥 (Bridge Token)**」（或运行 `npm run token` 查看），粘贴到浏览器扩展弹窗底部的密钥输入框点击「**保存密钥**」即可永久存于 `chrome.storage.local`。
    - 后续修改代码后运行 `npm run build`，脚本会自动通知在线扩展热重载并刷新当前受控标签页。
 
 3. **启动托盘或连接 MCP**：
@@ -131,5 +132,5 @@ ChromeAgentBridge/
 ## 设计定位与同类对比要点
 
 - **核心定位**：专精**日常桌面 Chrome 网页直连**（复用全部登录态、Cookie 与风控指纹，不占桌面键鼠焦点、不弹 `remote-debugging` 确认框）。
-- **多会话与断连容错**：通过 `Hub/Peer` 中继 + 25s 协议心跳看门狗，解决多 AI 会话互踢与 MV3 Service Worker 休眠断连痛点。
+- **多会话与断连容错**：通过 `Hub/Peer` 中继 + 25s 协议心跳看门狗，支持 Peer 故障转移（Failover）接管；日常使用建议通过桌面托盘 `--daemon` 持续守护端口，避免短命会话退出引发切换抖动。
 - **边界说明**：原生系统窗口（OS 设置、桌面客户端、本地文件管理器）与云端 CI/CD 并发无头压测不属于扩展桥接能力范围，分别由桌面级 Computer Use（如 `Cua` / `UFO`）与标准 `Playwright` 无头测试承担。

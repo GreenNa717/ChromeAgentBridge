@@ -6,6 +6,7 @@
  * 2. 将底层合成事件与拖拽流程拆至 `dom-events.js` / `dom-drag.js`，并在元素侧对 `aria-label`/`title`/`data-testid`/文本全面检测高风险操作。
  */
 
+import { matchSensitiveText } from "../../../shared/guard-rules.js";
 import { querySelectorDeep } from "./snapshot.js";
 import {
   buildKeyInit,
@@ -77,36 +78,38 @@ export class DomActionExecutor {
   }
 
   /**
-   * 校验目标元素可见文本与无障碍/测试属性是否命中高风险敏感词（覆盖纯图标按钮场景）
+   * 校验目标元素（及其所在按钮祖先）的可见文本与无障碍/测试属性是否命中高风险敏感规则
    * @param {Element} el 目标元素
-   * @param {string[]} [keywords] 高风险关键词列表
    */
-  assertNotSensitiveElement(el, keywords) {
-    if (!Array.isArray(keywords) || keywords.length === 0 || !el) return;
-    const parts = [
-      this.snapshot.getElementLabel(el),
-      el.getAttribute?.("aria-label") || "",
-      el.getAttribute?.("title") || "",
-      el.getAttribute?.("alt") || "",
-      el.getAttribute?.("data-testid") || "",
-      el.getAttribute?.("name") || "",
-      typeof el.value === "string" ? el.value : "",
-    ];
-    const hay = parts.join(" ").toLowerCase();
-    if (!hay.trim()) return;
-    for (const kw of keywords) {
-      if (hay.includes(kw)) {
-        throw new Error(`__SENSITIVE_MATCH__:${kw}`);
-      }
+  assertNotSensitiveElement(el) {
+    if (!el) return;
+    const interactiveAncestor = el.closest?.("button, a[href], [role='button'], [role='link']") || null;
+    const targets = interactiveAncestor && interactiveAncestor !== el ? [el, interactiveAncestor] : [el];
+    const parts = [];
+    for (const node of targets) {
+      parts.push(
+        this.snapshot.getElementLabel(node),
+        node.getAttribute?.("aria-label") || "",
+        node.getAttribute?.("title") || "",
+        node.getAttribute?.("alt") || "",
+        node.getAttribute?.("data-testid") || "",
+        node.getAttribute?.("name") || "",
+        typeof node.value === "string" ? node.value : ""
+      );
+    }
+    const matched = matchSensitiveText(parts.join(" "));
+    if (matched) {
+      throw new Error(`__SENSITIVE_MATCH__:${matched}`);
     }
   }
 
   /** 解析点击/悬停目标及视口中心坐标 */
   async resolveClickPoint(params) {
+    const checkSensitive = Boolean(params.__checkSensitive) || Array.isArray(params.__sensitiveKeywords);
     if (params.uid || params.selector) {
       const el = this.snapshot.resolveTarget(params);
-      if (Array.isArray(params.__sensitiveKeywords)) {
-        this.assertNotSensitiveElement(el, params.__sensitiveKeywords);
+      if (checkSensitive) {
+        this.assertNotSensitiveElement(el);
       }
       const label = params.label || this.snapshot.getElementLabel(el);
       const badgePrefix = params.hover
@@ -126,8 +129,8 @@ export class DomActionExecutor {
       const cx = params.x;
       const cy = params.y;
       const el = document.elementFromPoint(cx, cy) || document.body;
-      if (el && Array.isArray(params.__sensitiveKeywords)) {
-        this.assertNotSensitiveElement(el, params.__sensitiveKeywords);
+      if (el && checkSensitive) {
+        this.assertNotSensitiveElement(el);
       }
       const label =
         params.label || `${this.snapshot.getElementLabel(el)} (${Math.round(cx)},${Math.round(cy)})`;

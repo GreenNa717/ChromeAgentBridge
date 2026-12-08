@@ -37,6 +37,9 @@ export const consoleBuffers = new Map();
 /** 网络请求缓冲区（tabId -> { list: Array<Record<string, any>>, byId: Map<string, Record<string, any>> }） */
 export const networkBuffers = new Map();
 
+/** 每个标签页中已创建的 Runtime 执行上下文（tabId -> Map<contextId, { frameId: string, isDefault: boolean }>） */
+export const runtimeContexts = new Map();
+
 /**
  * 取消指定标签页的空闲自动分离定时器
  * @param {number} tabId 标签页 ID
@@ -64,6 +67,9 @@ export function touchDebuggerActivity(tabId) {
     if (consoleEnabledTabs.has(tabId) || networkEnabledTabs.has(tabId)) return;
     detachDebugger(tabId).catch(() => {});
   }, IDLE_DETACH_MS);
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
   idleDetachTimers.set(tabId, timer);
 }
 
@@ -117,6 +123,7 @@ function cleanupTabDebuggerState(tabId) {
   consoleEnabledTabs.delete(tabId);
   networkEnabledTabs.delete(tabId);
   pendingDialogs.delete(tabId);
+  runtimeContexts.delete(tabId);
 }
 
 /**
@@ -174,6 +181,27 @@ export function initDebuggerLifecycleListeners() {
         line: typeof details.lineNumber === "number" ? details.lineNumber + 1 : undefined,
         timestamp: Date.now(),
       });
+    } else if (method === "Runtime.executionContextCreated") {
+      const ctx = params?.context;
+      if (ctx && typeof ctx.id === "number") {
+        let ctxMap = runtimeContexts.get(tabId);
+        if (!ctxMap) {
+          ctxMap = new Map();
+          runtimeContexts.set(tabId, ctxMap);
+        }
+        ctxMap.set(ctx.id, {
+          frameId: ctx.auxData?.frameId || "",
+          isDefault: Boolean(ctx.auxData?.isDefault),
+          type: ctx.auxData?.type || "",
+        });
+      }
+    } else if (method === "Runtime.executionContextDestroyed") {
+      const ctxMap = runtimeContexts.get(tabId);
+      if (ctxMap && typeof params?.executionContextId === "number") {
+        ctxMap.delete(params.executionContextId);
+      }
+    } else if (method === "Runtime.executionContextsCleared") {
+      runtimeContexts.delete(tabId);
     } else if (method === "Log.entryAdded" && consoleEnabledTabs.has(tabId)) {
       const entry = params?.entry || {};
       const rawLevel = String(entry.level || "info").toLowerCase();
@@ -251,6 +279,68 @@ export function getAttachedTabIds() {
  */
 export function getPendingDialog(tabId) {
   return pendingDialogs.get(tabId) || null;
+}
+
+/**
+ * 扁平化收集 CDP `Page.getFrameTree` 中的帧列表
+ * @param {any} treeNode CDP 帧树节点
+ * @param {Array<{ id: string, url: string }>} [out=[]] 输出集合
+ * @returns {Array<{ id: string, url: string }>}
+ */
+function flattenCdpFrameTree(treeNode, out = []) {
+  if (!treeNode || !treeNode.frame) return out;
+  out.push({ id: treeNode.frame.id, url: treeNode.frame.url || "" });
+  if (Array.isArray(treeNode.childFrames)) {
+    for (const child of treeNode.childFrames) {
+      flattenCdpFrameTree(child, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * 解析指定 Chrome `frameId` 在 CDP `Runtime.evaluate` 中对应的默认 MAIN world `executionContextId`
+ * @param {number} tabId 标签页 ID
+ * @param {number} chromeFrameId 浏览器扩展侧 frameId（0 表示顶层）
+ * @returns {Promise<number | undefined>} 对应的 contextId，未找到子 frame 上下文时显式抛错
+ */
+export async function resolveCdpFrameContextId(tabId, chromeFrameId) {
+  if (!chromeFrameId || chromeFrameId <= 0) {
+    return undefined;
+  }
+
+  let frameUrl = "";
+  if (chrome.webNavigation?.getFrame) {
+    const info = await chrome.webNavigation.getFrame({ tabId, frameId: chromeFrameId }).catch(() => null);
+    frameUrl = info?.url || "";
+  }
+  if (!frameUrl) {
+    throw new Error(`Cannot resolve frame metadata for trusted evaluate in frameId=${chromeFrameId}.`);
+  }
+
+  await chrome.debugger.sendCommand({ tabId }, "Page.enable").catch(() => {});
+  pageEnabledTabs.add(tabId);
+  await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
+  await new Promise((r) => setTimeout(r, 25));
+
+  const treeRes = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
+  const cdpFrames = flattenCdpFrameTree(treeRes?.frameTree);
+  const matchingCdpFrames = cdpFrames.filter((f) => f.url === frameUrl);
+  const ctxMap = runtimeContexts.get(tabId);
+
+  if (ctxMap && matchingCdpFrames.length > 0) {
+    for (const targetFrame of matchingCdpFrames) {
+      for (const [ctxId, meta] of ctxMap.entries()) {
+        if (meta.frameId === targetFrame.id && meta.isDefault) {
+          return ctxId;
+        }
+      }
+    }
+  }
+
+  throw new Error(
+    `Cannot resolve CDP MAIN world execution context for frameId=${chromeFrameId} (${frameUrl}).`
+  );
 }
 
 /**

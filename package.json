@@ -9,7 +9,8 @@
     "build": "node scripts/build.mjs",
     "build:js": "node scripts/build.mjs --js-only",
     "build:exe": "node scripts/build.mjs --exe-only",
-    "start:daemon": "node mcp-server/index.js --daemon"
+    "start:daemon": "node mcp-server/index.js --daemon",
+    "token": "node -e \"import('./mcp-server/src/bridge/auth.js').then(m => { console.log('Token Path:', m.getBridgeTokenPath()); console.log('Bridge Token:', m.ensureLocalBridgeToken()); })\""
   },
   "devDependencies": {
     "esbuild": "^0.25.0"
