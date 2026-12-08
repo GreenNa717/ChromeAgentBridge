@@ -1,3 +1,5 @@
+import { LOCAL_BRIDGE_TOKEN } from "../config/local-token.js";
+
 /**
  * Chrome 扩展弹窗前端交互控制器模块
  *
@@ -43,6 +45,8 @@ class PopupController {
     this.allowedTabsOnly = false;
     /** 最近一次更新检测快照 */
     this.latestUpdateInfo = null;
+    /** 本机桥接鉴权 Token（仅存于扩展特权环境，不下发页面内容脚本） */
+    this.bridgeToken = LOCAL_BRIDGE_TOKEN;
     /** 存储变更防抖定时器 */
     this.storageSyncTimer = null;
 
@@ -358,7 +362,10 @@ class PopupController {
     try {
       const resp = await fetch(
         `${this.getBridgeHttpBase()}/update-check${force ? "?force=1" : ""}`,
-        { cache: "no-store" }
+        {
+          cache: "no-store",
+          headers: this.bridgeToken ? { Authorization: `Bearer ${this.bridgeToken}` } : {},
+        }
       );
       if (resp.ok) {
         const data = await resp.json();
@@ -456,8 +463,11 @@ class PopupController {
     try {
       const resp = await fetch(`${this.getBridgeHttpBase()}/update-apply`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
+        headers: {
+          "Content-Type": "application/json",
+          ...(this.bridgeToken ? { Authorization: `Bearer ${this.bridgeToken}` } : {}),
+        },
+        body: JSON.stringify({ skipExe: true }),
       });
       const result = await resp.json();
       if (result.ok) {
@@ -481,8 +491,11 @@ class PopupController {
    * @returns {Promise<void>}
    */
   async init() {
-    const stored = await chrome.storage.local.get(["wsUrl"]);
+    const stored = await chrome.storage.local.get(["wsUrl", "bridgeToken"]);
     if (stored.wsUrl) this.wsUrlInput.value = stored.wsUrl;
+    if (typeof stored.bridgeToken === "string" && stored.bridgeToken.trim()) {
+      this.bridgeToken = stored.bridgeToken.trim();
+    }
     chrome.runtime.sendMessage({ type: "hud_get_state" }, (s) => this.render(s));
     this.checkForUpdates(false);
   }

@@ -19,15 +19,15 @@ import {
   revokeTabAuthorization,
   isTabAuthorized,
 } from "../storage/state-store.js";
-import { initDebuggerLifecycleListeners } from "./cdp-input.js";
+import { initDebuggerLifecycleListeners } from "./cdp-core.js";
 import { BridgeWsClient } from "./ws-client.js";
+import { handleAction } from "./action-router.js";
 import {
-  handleAction,
   initTabTrackingListeners,
   resolveTab,
   sendToTabContent,
   assignTabToBridgeGroup,
-} from "./action-router.js";
+} from "./tab-guard.js";
 
 /** 全局 WebSocket 客户端实例 */
 const wsClient = new BridgeWsClient(handleAction);

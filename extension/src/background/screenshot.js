@@ -5,7 +5,7 @@
  * 使用 `OffscreenCanvas` 裁剪目标区域（兼容跨 iframe 偏移）与高倍清晰放大输出。
  */
 
-import { captureCdpFullPageScreenshot } from "./cdp-input.js";
+import { captureCdpFullPageScreenshot } from "./cdp-inspect.js";
 
 /**
  * 将二进制 ArrayBuffer 高效转换为 Base64 字符串

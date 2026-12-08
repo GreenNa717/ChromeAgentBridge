@@ -7,30 +7,46 @@
  * 3. 提供受保护域名匹配与高风险动作检测，并在用户点击继续后记录当前会话放行。
  */
 
+import { LOCAL_BRIDGE_TOKEN } from "../config/local-token.js";
+
 /** 默认本地 WebSocket 服务地址 */
 export const DEFAULT_WS_URL = "ws://127.0.0.1:18923";
 /** 保留的最大动作日志条数 */
 export const MAX_ACTION_LOGS = 15;
+/** 受保护标签页单次人工确认后的临时放行窗口（20 秒或消费后立即失效） */
+const PROTECTED_TAB_GRACE_MS = 20000;
 
-/** 触发高风险保护的关键词列表（支付、转账、账号注销或永久删除） */
+/** 触发高风险保护的关键词列表（支付、转账、确认授权、账号注销或永久删除） */
 export const HIGH_RISK_KEYWORDS = [
   "立即支付",
   "确认付款",
   "支付订单",
   "提交订单",
+  "去结算",
   "确认转账",
+  "立即购买",
+  "确认提现",
+  "授权登录",
   "注销账号",
   "删除账号",
   "永久删除",
+  "解绑",
   "pay now",
   "confirm payment",
   "place order",
+  "submit order",
+  "checkout",
+  "purchase",
   "delete account",
+  "remove account",
+  "authorize",
+  "revoke access",
 ];
 
 /** 扩展运行期内存状态对象 */
 export const runtimeState = {
   wsUrl: DEFAULT_WS_URL,
+  bridgeToken: LOCAL_BRIDGE_TOKEN,
   connected: false,
   paused: false,
   hudVisible: true,
@@ -154,7 +170,10 @@ export async function approveCurrentTabAfterResume() {
     const tab = await chrome.tabs.get(runtimeState.lastControlledTabId);
     const host = extractHostname(tab?.url);
     if (host) {
-      approvedProtectedTabs.set(tab.id, host);
+      approvedProtectedTabs.set(tab.id, {
+        host,
+        expiresAt: Date.now() + PROTECTED_TAB_GRACE_MS,
+      });
     }
   } catch {
     // 忽略标签页已关闭的异常
@@ -162,22 +181,36 @@ export async function approveCurrentTabAfterResume() {
 }
 
 /**
- * 清除所有已记录的受保护域名放行状态（在再次手动暂停时调用）
+ * 清除所有已记录的受保护域名临时放行状态
  */
 export function clearApprovedProtectedTabs() {
   approvedProtectedTabs.clear();
 }
 
 /**
- * 检查某个标签页是否已被用户手动放行过
+ * 在受保护标签页上消费掉单次人工放行额度（防止一次同意后无限免检）
+ * @param {number} tabId 标签页 ID
+ */
+export function consumeProtectedTabApproval(tabId) {
+  approvedProtectedTabs.delete(tabId);
+}
+
+/**
+ * 检查某个标签页是否尚处于人工恢复后的临时放行窗口内
  * @param {number} tabId 标签页 ID
  * @param {string | undefined} url 当前 URL
- * @returns {boolean} 是否已放行当前域名
+ * @returns {boolean} 是否临时放行
  */
 export function isProtectedTabApproved(tabId, url) {
   const host = extractHostname(url);
   if (!host) return false;
-  return approvedProtectedTabs.get(tabId) === host;
+  const record = approvedProtectedTabs.get(tabId);
+  if (!record || record.host !== host) return false;
+  if (Date.now() > record.expiresAt) {
+    approvedProtectedTabs.delete(tabId);
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -322,6 +355,7 @@ export async function broadcastHudToActiveTabs() {
 export async function loadInitialState() {
   const stored = await chrome.storage.local.get([
     "wsUrl",
+    "bridgeToken",
     "paused",
     "hudVisible",
     "hudDock",
@@ -336,6 +370,9 @@ export async function loadInitialState() {
   ]);
   if (typeof stored.wsUrl === "string" && stored.wsUrl.trim()) {
     runtimeState.wsUrl = stored.wsUrl.trim();
+  }
+  if (typeof stored.bridgeToken === "string" && stored.bridgeToken.trim()) {
+    runtimeState.bridgeToken = stored.bridgeToken.trim();
   }
   if (typeof stored.paused === "boolean") {
     runtimeState.paused = stored.paused;

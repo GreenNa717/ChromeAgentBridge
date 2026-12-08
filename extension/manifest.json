@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Antigravity Chrome Bridge",
+  "name": "ChromeAgentBridge",
   "version": "1.3.0",
-  "description": "通过本地 WebSocket MCP 直连日常桌面 Chrome，支持跨 iframe、原生弹窗、文件上传、可视化 HUD 与自定义主题。",
+  "description": "多浏览器直连 MCP 扩展（支持 Chrome/Edge/Brave/Opera/Firefox）：跨 iframe、文件直传、可视化 HUD 与本地 Token 鉴权。",
   "permissions": [
     "tabs",
     "tabGroups",

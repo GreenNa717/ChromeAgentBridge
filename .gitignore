@@ -4,3 +4,7 @@ Thumbs.db
 *.log
 .env
 cua/
+dist/
+extension/dist/
+mcp-server/dist/
+extension/src/config/local-token.js

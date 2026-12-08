@@ -349,15 +349,16 @@ export class UpdateManager {
   }
 
   /**
-   * 拉取 GitHub 最新代码并重新构建运行产物（JS Bundle + Firefox 扩展 + 桌面托盘 exe）
+   * 拉取 GitHub 最新代码并重新构建运行产物（JS Bundle + 必要时桌面托盘 exe）
+   * @param {{ skipExe?: boolean }} [options] 更新构建选项
    * @returns {Promise<Record<string, any>>} 更新执行结果
    */
-  async applyUpdate() {
+  async applyUpdate(options = {}) {
     if (this.applyingPromise) {
       return this.applyingPromise;
     }
 
-    this.applyingPromise = this.performUpdate();
+    this.applyingPromise = this.performUpdate(options);
     try {
       return await this.applyingPromise;
     } finally {
@@ -366,10 +367,31 @@ export class UpdateManager {
   }
 
   /**
-   * 执行实际 Git 快进拉取与全量构建流水线
+   * 检测两次提交之间桌面托盘 C# 源码是否存在变更
+   * @param {string} fromCommit 起始提交 SHA
+   * @param {string} toCommit 目标提交 SHA
+   * @returns {Promise<boolean>} 是否涉及 `desktop-tray/` 修改
+   */
+  async hasTraySourceChanges(fromCommit, toCommit) {
+    if (!fromCommit || !toCommit || fromCommit === toCommit) return false;
+    try {
+      const diffRes = await runCommand(
+        "git",
+        ["diff", "--name-only", `${fromCommit}..${toCommit}`, "--", "desktop-tray/"],
+        { cwd: this.projectRoot, timeoutMs: 5000 }
+      );
+      return diffRes.stdout.trim().length > 0;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * 执行实际 Git 快进拉取与最小必要构建流水线
+   * @param {{ skipExe?: boolean }} [options] 执行选项
    * @returns {Promise<Record<string, any>>} 执行结果
    */
-  async performUpdate() {
+  async performUpdate(options = {}) {
     const before = await this.getLocalRepoInfo();
     if (!before.isGitRepo) {
       return {
@@ -394,29 +416,60 @@ export class UpdateManager {
 
     const after = await this.getLocalRepoInfo();
     const changed = after.currentCommit !== before.currentCommit || after.currentVersion !== before.currentVersion;
+    let trayNeedsManualRebuild = false;
 
     if (changed) {
-      await runCommand(
-        process.execPath,
-        [path.join(this.projectRoot, "scripts", "build.mjs")],
-        { cwd: this.projectRoot, timeoutMs: 60000 }
-      );
+      const trayChanged = await this.hasTraySourceChanges(before.currentCommit, after.currentCommit);
+      const shouldSkipExe = Boolean(options.skipExe) || !trayChanged;
+      const buildArgs = [path.join(this.projectRoot, "scripts", "build.mjs")];
+      if (shouldSkipExe) {
+        buildArgs.push("--js-only");
+        trayNeedsManualRebuild = trayChanged && Boolean(options.skipExe);
+      }
+
+      await runCommand(process.execPath, buildArgs, {
+        cwd: this.projectRoot,
+        timeoutMs: 60000,
+      });
     }
 
-    // 清除检测缓存，立即刷新最新结果
     this.cachedResult = null;
     this.cachedAt = 0;
 
     return {
       ok: true,
       updated: changed,
+      trayNeedsManualRebuild,
       previousVersion: before.currentVersion,
       currentVersion: after.currentVersion,
       previousCommit: before.currentCommitShort,
       currentCommit: after.currentCommitShort,
       message: changed
-        ? `已更新到 v${after.currentVersion} (${after.currentCommitShort}) 并完成重建。若守护进程或扩展有更新，建议重启服务/重载扩展。`
+        ? trayNeedsManualRebuild
+          ? `已更新到 v${after.currentVersion} (${after.currentCommitShort}) 并重建 JS/扩展；托盘端源码有变更，请退出托盘后运行 npm run build 完成 exe 更新。`
+          : `已更新到 v${after.currentVersion} (${after.currentCommitShort}) 并完成重建。`
         : `当前已处于最新提交 (${after.currentCommitShort})，无需重复更新。`,
     };
   }
+}
+
+// 支持作为独立 CLI 脚本直接调用（供离线桌面端复用同一份检测/更新逻辑，避免多语言重复实现）
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = new Set(process.argv.slice(2));
+  const manager = new UpdateManager();
+  (async () => {
+    const output = args.has("--apply")
+      ? await manager.applyUpdate({ skipExe: args.has("--skip-exe") })
+      : await manager.checkForUpdates({ force: args.has("--force") });
+    process.stdout.write(JSON.stringify(output));
+    process.exit(output?.ok === false ? 1 : 0);
+  })().catch((err) => {
+    process.stdout.write(
+      JSON.stringify({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    process.exit(1);
+  });
 }

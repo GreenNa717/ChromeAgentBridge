@@ -102,7 +102,11 @@ export class BridgeWsClient {
     this.cleanupSocket();
 
     try {
-      const socket = new WebSocket(runtimeState.wsUrl);
+      const targetUrl = new URL(runtimeState.wsUrl);
+      if (runtimeState.bridgeToken) {
+        targetUrl.searchParams.set("token", runtimeState.bridgeToken);
+      }
+      const socket = new WebSocket(targetUrl.toString());
       this.ws = socket;
 
       socket.onopen = async () => {

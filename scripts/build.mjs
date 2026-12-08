@@ -14,10 +14,27 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { ensureLocalBridgeToken } from "../mcp-server/src/bridge/auth.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
 const BRIDGE_PORT = Number.parseInt(process.env.CHROME_BRIDGE_PORT || "18923", 10);
+
+/**
+ * 同步本机鉴权 Token 到扩展构建配置文件（该文件受 `.gitignore` 忽略，不入库）
+ * @returns {string} 本机共享鉴权 Token
+ */
+function syncExtensionLocalToken() {
+  const token = ensureLocalBridgeToken();
+  const configDir = path.join(ROOT_DIR, "extension", "src", "config");
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(configDir, "local-token.js"),
+    `/** 本机自动生成的局部鉴权 Token（不提交至 Git） */\nexport const LOCAL_BRIDGE_TOKEN = ${JSON.stringify(token)};\n`,
+    "utf8"
+  );
+  return token;
+}
 
 /** 解析命令行开关 */
 const args = new Set(process.argv.slice(2));
@@ -31,6 +48,7 @@ const noReload = args.has("--no-reload");
  */
 async function buildJsBundles() {
   const t0 = performance.now();
+  syncExtensionLocalToken();
 
   await Promise.all([
     // 后端 MCP Server（保留外部 node_modules 引用以保持产物精简）
@@ -156,14 +174,6 @@ function buildTrayExe() {
   const outDir = path.join(ROOT_DIR, "dist");
   fs.mkdirSync(outDir, { recursive: true });
   const outExe = path.join(outDir, "ChromeAgentBridge.exe");
-  const oldExe = `${outExe}.old`;
-  if (fs.existsSync(oldExe)) {
-    try {
-      fs.unlinkSync(oldExe);
-    } catch {
-      // 旧实例仍未退出时保留 .old 文件，等待下次清理
-    }
-  }
 
   const trayDir = path.join(ROOT_DIR, "desktop-tray");
   const csFiles = fs
@@ -175,30 +185,28 @@ function buildTrayExe() {
     throw new Error("desktop-tray 目录中没有找到任何 .cs 源码文件。");
   }
 
-  const cscArgs = [
-    "/nologo",
-    "/utf8output",
-    "/target:winexe",
-    "/optimize+",
-    "/platform:anycpu",
-    "/r:System.Windows.Forms.dll",
-    "/r:System.Drawing.dll",
-    "/r:System.Web.Extensions.dll",
-    "/r:Microsoft.CSharp.dll",
-    `/out:${outExe}`,
-    ...csFiles,
-  ];
-
   try {
-    execFileSync(csc, cscArgs, { stdio: "inherit" });
+    execFileSync(
+      csc,
+      [
+        "/nologo",
+        "/utf8output",
+        "/target:winexe",
+        "/optimize+",
+        "/platform:anycpu",
+        "/r:System.Windows.Forms.dll",
+        "/r:System.Drawing.dll",
+        "/r:System.Web.Extensions.dll",
+        "/r:Microsoft.CSharp.dll",
+        `/out:${outExe}`,
+        ...csFiles,
+      ],
+      { stdio: "inherit" }
+    );
   } catch (err) {
-    // 若当前托盘 exe 正在运行导致覆盖写锁，先将运行中镜像重命名为 .old 后重新编译
-    if (fs.existsSync(outExe)) {
-      fs.renameSync(outExe, oldExe);
-      execFileSync(csc, cscArgs, { stdio: "inherit" });
-    } else {
-      throw err;
-    }
+    throw new Error(
+      `编译 ${outExe} 失败（若 ChromeAgentBridge.exe 正在托盘运行，请先退出托盘后再重新执行 npm run build）：${err?.message || err}`
+    );
   }
 
   // 注册 Windows 开始菜单快捷方式，保证 Windows 搜索立即可见
@@ -215,6 +223,7 @@ function buildTrayExe() {
  */
 function triggerExtensionAutoReload() {
   return new Promise((resolve) => {
+    const token = ensureLocalBridgeToken();
     const body = JSON.stringify({
       action: "reload_extension",
       params: { refreshTabs: true },
@@ -229,6 +238,7 @@ function triggerExtensionAutoReload() {
         headers: {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(body),
+          Authorization: `Bearer ${token}`,
         },
         timeout: 900,
       },

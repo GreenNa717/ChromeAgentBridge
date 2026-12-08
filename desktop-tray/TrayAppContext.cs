@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Threading;
@@ -7,8 +8,7 @@ using System.Windows.Forms;
 namespace ChromeAgentBridgeTray
 {
     /// <summary>
-    /// Windows 系统托盘应用上下文控制器。
-    /// 管理托盘图标状态切换、右键上下文菜单（含暂停接管/开机自启）、主窗口唤出以及单实例唤醒。
+    /// Windows 系统托盘应用上下文控制器（全异步菜单调度，不阻塞 UI 主线程）。
     /// </summary>
     public sealed class TrayAppContext : ApplicationContext
     {
@@ -33,10 +33,8 @@ namespace ChromeAgentBridgeTray
         private UpdateCheckResult _pendingUpdate;
 
         /// <summary>
-        /// 初始化托盘图标、守护服务及主界面
+        /// 初始化托盘图标、守护服务及主控制窗体
         /// </summary>
-        /// <param name="startMinimized">启动时是否直接隐藏到托盘</param>
-        /// <param name="activateEvent">单实例唤醒事件句柄</param>
         public TrayAppContext(bool startMinimized, EventWaitHandle activateEvent)
         {
             _activateEvent = activateEvent;
@@ -53,7 +51,7 @@ namespace ChromeAgentBridgeTray
                 }
                 catch
                 {
-                    // 忽略快捷方式写入权限问题
+                    // 忽略快捷方式写入权限异常
                 }
             }
 
@@ -65,7 +63,7 @@ namespace ChromeAgentBridgeTray
                 }
                 catch
                 {
-                    // 允许在控制面板手动查看并重启
+                    // 允许在主界面手动排查并启动
                 }
             }
 
@@ -108,17 +106,18 @@ namespace ChromeAgentBridgeTray
             ScheduleStartupUpdateCheck();
         }
 
-        /// <summary>
-        /// 监听二次启动发来的唤醒信号并激活主窗体
-        /// </summary>
         private void RegisterActivateSignal()
         {
             _activateWaitHandle = ThreadPool.RegisterWaitForSingleObject(
                 _activateEvent,
-                (state, timedOut) =>
+                delegate
                 {
                     if (_mainForm.IsDisposed) return;
-                    _mainForm.BeginInvoke(new Action(ShowMainWindow));
+                    try
+                    {
+                        if (_mainForm.IsHandleCreated) _mainForm.BeginInvoke(new Action(ShowMainWindow));
+                    }
+                    catch { }
                 },
                 null,
                 -1,
@@ -126,9 +125,6 @@ namespace ChromeAgentBridgeTray
             );
         }
 
-        /// <summary>
-        /// 生成 16x16 极简纯色状态托盘图标，避免依赖外部 `.ico` 资源文件
-        /// </summary>
         private static Icon BuildStatusIcon(Color fill)
         {
             using (var bmp = new Bitmap(16, 16))
@@ -149,8 +145,42 @@ namespace ChromeAgentBridgeTray
         }
 
         /// <summary>
-        /// 构建托盘右键菜单（打开面板、暂停/恢复、开机自启、重启守护、隐藏/退出）
+        /// 在后台线程执行托盘右键菜单命令，完成后异步通知 UI 刷新
         /// </summary>
+        private void RunMenuAsync(Action work, string errorTitle)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Exception err = null;
+                try
+                {
+                    work();
+                }
+                catch (Exception ex)
+                {
+                    err = ex;
+                }
+
+                if (_mainForm.IsDisposed) return;
+                try
+                {
+                    if (_mainForm.IsHandleCreated)
+                    {
+                        _mainForm.BeginInvoke(new Action(delegate
+                        {
+                            if (err != null)
+                            {
+                                MessageBox.Show(err.Message, errorTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }
+                            UpdateTrayIconStatus();
+                            if (_mainForm.Visible) _mainForm.RefreshStatus();
+                        }));
+                    }
+                }
+                catch { }
+            });
+        }
+
         private ContextMenuStrip BuildTrayMenu()
         {
             var menu = new ContextMenuStrip();
@@ -158,9 +188,8 @@ namespace ChromeAgentBridgeTray
 
             _pauseMenuItem = new ToolStripMenuItem("暂停 / 恢复 AI 操控", null, (s, e) =>
             {
-                _manager.SendControl(_config.Port, "toggle_pause");
-                UpdateTrayIconStatus();
-                if (_mainForm.Visible) _mainForm.RefreshStatus();
+                int port = _config.Port;
+                RunMenuAsync(delegate { _manager.SendControl(port, "toggle_pause"); }, "切换暂停失败");
             });
             menu.Items.Add(_pauseMenuItem);
 
@@ -181,44 +210,41 @@ namespace ChromeAgentBridgeTray
             menu.Items.Add(_autoStartMenuItem);
             UpdateAutoStartMenuCheck();
 
-            menu.Items.Add("重载 Chrome 扩展并刷新页面", null, (s, e) =>
+            menu.Items.Add("重载扩展并刷新页面", null, (s, e) =>
             {
-                _manager.SendControl(
-                    _config.Port,
-                    "reload_extension",
-                    new System.Collections.Generic.Dictionary<string, object> { { "refreshTabs", true } }
+                int port = _config.Port;
+                RunMenuAsync(
+                    delegate
+                    {
+                        _manager.SendControl(port, "reload_extension", new Dictionary<string, object> { { "refreshTabs", true } });
+                    },
+                    "重载扩展失败"
                 );
             });
+
             menu.Items.Add("重启本地桥接服务", null, (s, e) =>
             {
-                try
-                {
-                    _manager.RestartDaemon(_config.Port);
-                    UpdateTrayIconStatus();
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(ex.Message, "重启失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
+                int port = _config.Port;
+                RunMenuAsync(delegate { _manager.RestartDaemon(port); }, "重启服务失败");
             });
-            menu.Items.Add("打开 Chrome 扩展目录", null, (s, e) =>
+
+            menu.Items.Add("打开扩展目录", null, (s, e) =>
             {
                 System.Diagnostics.Process.Start("explorer.exe", _manager.ExtensionDir);
             });
+
             menu.Items.Add("检查 GitHub 更新", null, (s, e) =>
             {
                 ShowMainWindow();
                 _mainForm.TriggerManualUpdateCheck();
             });
+
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("隐藏窗口到托盘", null, (s, e) => _mainForm.Hide());
             menu.Items.Add("完全退出", null, (s, e) => ExitApplication());
             return menu;
         }
 
-        /// <summary>
-        /// 同步托盘右键菜单里「开机自启」勾选状态
-        /// </summary>
         private void UpdateAutoStartMenuCheck()
         {
             if (_autoStartMenuItem != null)
@@ -227,26 +253,14 @@ namespace ChromeAgentBridgeTray
             }
         }
 
-        /// <summary>
-        /// 显示并前置主控制窗口
-        /// </summary>
         private void ShowMainWindow()
         {
-            if (!_mainForm.Visible)
-            {
-                _mainForm.Show();
-            }
-            if (_mainForm.WindowState == FormWindowState.Minimized)
-            {
-                _mainForm.WindowState = FormWindowState.Normal;
-            }
+            if (!_mainForm.Visible) _mainForm.Show();
+            if (_mainForm.WindowState == FormWindowState.Minimized) _mainForm.WindowState = FormWindowState.Normal;
             _mainForm.Activate();
             _mainForm.RefreshStatus();
         }
 
-        /// <summary>
-        /// 启动后延迟 2 秒自动检测一次 GitHub 更新，发现新版时显示气泡并同步主窗体状态
-        /// </summary>
         private void ScheduleStartupUpdateCheck()
         {
             int port = _config.Port;
@@ -255,7 +269,7 @@ namespace ChromeAgentBridgeTray
                 Thread.Sleep(2000);
                 if (_mainForm.IsDisposed) return;
 
-                UpdateCheckResult res = null;
+                UpdateCheckResult res;
                 try
                 {
                     res = _manager.CheckForUpdates(port, false);
@@ -284,30 +298,23 @@ namespace ChromeAgentBridgeTray
                         }));
                     }
                 }
-                catch
-                {
-                    // 忽略退出阶段回调异常
-                }
+                catch { }
             });
         }
 
-        /// <summary>
-        /// 在后台线程异步查询本地 `/status`，并回到 UI 线程更新托盘图标、暂停勾选和悬停提示
-        /// </summary>
         private void UpdateTrayIconStatus()
         {
-            if (Interlocked.CompareExchange(ref _trayUpdatingFlag, 1, 0) != 0)
-            {
-                return;
-            }
+            if (_mainForm.IsDisposed) return;
+            if (Interlocked.CompareExchange(ref _trayUpdatingFlag, 1, 0) != 0) return;
 
             int port = _config.Port;
+            bool formVisible = _mainForm.Visible;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 BridgeHealthStatus status = null;
                 try
                 {
-                    status = _manager.QueryFullStatus(port);
+                    status = formVisible ? _manager.QueryFullStatus(port) : _manager.QueryHealth(port);
                 }
                 finally
                 {
@@ -322,25 +329,15 @@ namespace ChromeAgentBridgeTray
                         _mainForm.BeginInvoke(new Action<BridgeHealthStatus>(ApplyTrayStatus), status);
                     }
                 }
-                catch
-                {
-                    // 忽略程序退出阶段的异步派发异常
-                }
+                catch { }
             });
         }
 
-        /// <summary>
-        /// 将后台查询结果应用到系统托盘图标与右键菜单状态
-        /// </summary>
-        /// <param name="status">服务状态快照</param>
         private void ApplyTrayStatus(BridgeHealthStatus status)
         {
             if (_mainForm.IsDisposed) return;
             UpdateAutoStartMenuCheck();
-            if (_mainForm.Visible)
-            {
-                _mainForm.ApplyStatusFromHost(status);
-            }
+            if (_mainForm.Visible) _mainForm.ApplyStatusFromHost(status);
 
             int nextState;
             if (!status.Reachable) nextState = 0;
@@ -383,24 +380,15 @@ namespace ChromeAgentBridgeTray
             }
         }
 
-        /// <summary>
-        /// 清理所有后台进程与托盘图标并退出程序
-        /// </summary>
         private void ExitApplication()
         {
             _trayPollTimer.Stop();
             _trayPollTimer.Dispose();
-            if (_activateWaitHandle != null)
-            {
-                _activateWaitHandle.Unregister(null);
-            }
+            if (_activateWaitHandle != null) _activateWaitHandle.Unregister(null);
             _notifyIcon.Visible = false;
             _notifyIcon.Dispose();
             _manager.Dispose();
-            if (!_mainForm.IsDisposed)
-            {
-                _mainForm.Dispose();
-            }
+            if (!_mainForm.IsDisposed) _mainForm.Dispose();
             ExitThread();
         }
     }
