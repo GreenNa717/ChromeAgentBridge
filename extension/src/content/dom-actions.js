@@ -179,24 +179,29 @@ export class DomActionExecutor {
         this.hud.clearAnnotations();
         return { annotated: false, count: 0 };
       }
-      if (this.snapshot.uidRegistry.size === 0) {
-        this.snapshot.takeSnapshot({ maxElements: 100, includeText: false, viewportOnly: true });
-      }
       const maxBadges = Math.max(10, Math.min(120, params.maxBadges ?? 80));
-      const items = [];
-      for (const [uid, el] of this.snapshot.uidRegistry.entries()) {
-        if (items.length >= maxBadges) break;
-        if (!uid.startsWith("e") || !el || !el.isConnected) continue;
-        const vis = this.snapshot.getVisibleRect(el);
-        if (!vis) continue;
-        const { rect } = vis;
-        if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) {
-          continue;
+      let items = [];
+      let ephemeral = false;
+
+      if (this.snapshot.uidRegistry.size > 0) {
+        for (const [uid, el] of this.snapshot.uidRegistry.entries()) {
+          if (items.length >= maxBadges) break;
+          if (!uid.startsWith("e") || !el || !el.isConnected) continue;
+          const vis = this.snapshot.getVisibleRect(el);
+          if (!vis) continue;
+          const { rect } = vis;
+          if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) {
+            continue;
+          }
+          items.push({ uid, rect });
         }
-        items.push({ uid, rect });
+      } else {
+        // 尚未运行 chrome_snapshot 时仅做临时视口标注，绝不悄悄覆写 uidRegistry
+        ephemeral = true;
+        items = this.snapshot.collectViewportAnnotationTargets(maxBadges);
       }
       await this.hud.showAnnotations(items);
-      return { annotated: true, count: items.length };
+      return { annotated: true, ephemeral, count: items.length };
     });
 
     this.registerAction("prepare_click", async (params) => {
@@ -577,16 +582,16 @@ export class DomActionExecutor {
       const label = params.label || this.snapshot.getElementLabel(el);
       ensureInViewport(el);
       this.hud.highlightElement(el, `UPLOAD · ${label}`, 1500);
-      const token = `agy_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      el.setAttribute("data-agy-file-id", token);
+      const token = `cab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      el.setAttribute("data-cab-file-id", token);
       return { token, label, multiple: Boolean(el.multiple), accept: el.accept || "" };
     });
 
     this.registerAction("clear_file_input_tag", (params) => {
       if (!params.token) return { ok: true };
-      const el = document.querySelector(`[data-agy-file-id="${params.token}"]`);
+      const el = document.querySelector(`[data-cab-file-id="${params.token}"]`);
       if (el) {
-        el.removeAttribute("data-agy-file-id");
+        el.removeAttribute("data-cab-file-id");
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
       }

@@ -64,7 +64,8 @@ namespace ChromeAgentBridgeTray
     {
         public bool Ok { get; set; }
         public bool Updated { get; set; }
-        public bool TrayNeedsManualRebuild { get; set; }
+        public bool ExePendingRestart { get; set; }
+        public string ExePendingPath { get; set; }
         public string Message { get; set; }
         public string Error { get; set; }
     }
@@ -442,10 +443,33 @@ namespace ChromeAgentBridgeTray
             {
                 Ok = GetBool(map, "ok"),
                 Updated = GetBool(map, "updated"),
-                TrayNeedsManualRebuild = GetBool(map, "trayNeedsManualRebuild"),
+                ExePendingRestart = GetBool(map, "exePendingRestart"),
+                ExePendingPath = GetString(map, "exePendingPath", string.Empty),
                 Message = GetString(map, "message", string.Empty),
                 Error = GetString(map, "error", string.Empty),
             };
+        }
+
+        /// <summary>
+        /// 启动延迟替换并重启当前运行中的托盘可执行文件（在退出托盘前调用）
+        /// </summary>
+        public void ScheduleSelfExeSwapAndRestart(string pendingExePath, string currentExePath)
+        {
+            if (string.IsNullOrEmpty(pendingExePath) || !File.Exists(pendingExePath)) return;
+            string script = string.Format(
+                "/c ping -n 2 127.0.0.1 >nul & move /y \"{0}\" \"{1}\" >nul & \"{1}\" --register-shortcut & start \"\" \"{1}\"",
+                pendingExePath,
+                currentExePath
+            );
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = script,
+                WorkingDirectory = _projectRoot,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+            });
         }
 
         private static string GetLocalJson(int port, string path, int timeoutMs)

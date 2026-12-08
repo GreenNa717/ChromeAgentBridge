@@ -273,31 +273,45 @@ export async function resolveTab(tabId) {
   }
 
   const allTabs = await chrome.tabs.query({});
-  const fallback = allTabs.find((t) => t.id && isInjectableUrl(t.url)) || allTabs[0];
+  const candidateTabs = runtimeState.allowedTabsOnly
+    ? allTabs.filter((t) => isTabAuthorized(t.id))
+    : allTabs;
+  const fallback = candidateTabs.find((t) => t.id && isInjectableUrl(t.url)) || candidateTabs[0];
   if (!fallback || !fallback.id) {
-    throw new Error("No open browser tabs found.");
+    throw new Error(
+      runtimeState.allowedTabsOnly
+        ? "当前已开启「标签页隔离模式」，尚无已授权的标签页。"
+        : "No open browser tabs found."
+    );
   }
   runtimeState.lastControlledTabId = fallback.id;
   return fallback;
 }
 
 /**
- * 等待标签页加载完成
+ * 等待标签页加载完成（当 `expectNavigation` 为 true 时必须观察到 loading/URL 变更后才认可 complete，防止 35ms 早退）
  * @param {number} tabId 标签页 ID
  * @param {number} [timeoutMs=15000] 超时时间
  * @param {"load" | "domcontentloaded"} [waitUntil="load"] 等待阶段
+ * @param {{ expectNavigation?: boolean, previousUrl?: string }} [options={}] 导航预期选项
  * @returns {Promise<chrome.tabs.Tab | { id: number }>}
  */
-export function waitForTabLoad(tabId, timeoutMs = 15000, waitUntil = "load") {
+export function waitForTabLoad(tabId, timeoutMs = 15000, waitUntil = "load", options = {}) {
   return new Promise((resolve) => {
     let finished = false;
     const fastDomMode = waitUntil === "domcontentloaded";
+    const expectNavigation = Boolean(options?.expectNavigation);
+    const previousUrl = String(options?.previousUrl || "");
+    let hasObservedNavigationStart = !expectNavigation;
 
     const done = async () => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(onUpdated);
+      if (chrome.webNavigation?.onCommitted) {
+        chrome.webNavigation.onCommitted.removeListener(onCommitted);
+      }
       if (chrome.webNavigation?.onDOMContentLoaded) {
         chrome.webNavigation.onDOMContentLoaded.removeListener(onDomLoaded);
       }
@@ -309,20 +323,33 @@ export function waitForTabLoad(tabId, timeoutMs = 15000, waitUntil = "load") {
       }
     };
 
+    const onCommitted = (details) => {
+      if (details?.tabId === tabId && details?.frameId === 0) {
+        hasObservedNavigationStart = true;
+      }
+    };
+
     const onUpdated = (updatedId, changeInfo) => {
-      if (updatedId === tabId && changeInfo.status === "complete") {
+      if (updatedId !== tabId) return;
+      if (changeInfo.status === "loading" || (changeInfo.url && changeInfo.url !== previousUrl)) {
+        hasObservedNavigationStart = true;
+      }
+      if (changeInfo.status === "complete" && hasObservedNavigationStart) {
         setTimeout(done, 35);
       }
     };
 
     const onDomLoaded = (details) => {
-      if (fastDomMode && details?.tabId === tabId && details?.frameId === 0) {
+      if (fastDomMode && details?.tabId === tabId && details?.frameId === 0 && hasObservedNavigationStart) {
         setTimeout(done, 40);
       }
     };
 
     const timer = setTimeout(done, timeoutMs);
     chrome.tabs.onUpdated.addListener(onUpdated);
+    if (chrome.webNavigation?.onCommitted) {
+      chrome.webNavigation.onCommitted.addListener(onCommitted);
+    }
     if (fastDomMode && chrome.webNavigation?.onDOMContentLoaded) {
       chrome.webNavigation.onDOMContentLoaded.addListener(onDomLoaded);
     }
@@ -330,12 +357,38 @@ export function waitForTabLoad(tabId, timeoutMs = 15000, waitUntil = "load") {
     chrome.tabs
       .get(tabId)
       .then((tab) => {
+        if (expectNavigation) {
+          if (tab?.status === "loading" || (previousUrl && tab?.url && tab.url !== previousUrl)) {
+            hasObservedNavigationStart = true;
+          }
+          return;
+        }
         if (tab?.status === "complete" && tab?.url && tab.url !== "about:blank") {
           setTimeout(done, 35);
         }
       })
       .catch(() => {});
   });
+}
+
+/**
+ * 校验打开或跳转到目标 URL 前是否命中受保护域名（若当前未临时放行则暂停拦截）
+ * @param {string} targetUrl 目标 URL
+ * @param {number | null} [tabId=null] 当前标签页 ID（用于查询临时放行额度）
+ * @returns {Promise<void>}
+ */
+export async function enforceNavigationUrlProtection(targetUrl, tabId = null) {
+  const matchedDomain = findMatchedProtectedDomain(targetUrl);
+  if (!matchedDomain) return;
+  if (typeof tabId === "number" && isProtectedTabApproved(tabId, targetUrl)) {
+    return;
+  }
+  runtimeState.paused = true;
+  pushActionLog("waiting_user", `受保护站点导航 (${matchedDomain})，已暂停等待人工确认`);
+  await persistAndBroadcastState();
+  throw new Error(
+    `目标地址命中受保护域名规则 "${matchedDomain}"，已自动暂停。请由用户在状态栏或托盘点击「继续」后再重试导航。`
+  );
 }
 
 /**

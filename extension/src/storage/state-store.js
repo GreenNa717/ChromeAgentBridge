@@ -355,7 +355,6 @@ export async function broadcastHudToActiveTabs() {
 export async function loadInitialState() {
   const stored = await chrome.storage.local.get([
     "wsUrl",
-    "bridgeToken",
     "paused",
     "hudVisible",
     "hudDock",
@@ -370,9 +369,6 @@ export async function loadInitialState() {
   ]);
   if (typeof stored.wsUrl === "string" && stored.wsUrl.trim()) {
     runtimeState.wsUrl = stored.wsUrl.trim();
-  }
-  if (typeof stored.bridgeToken === "string" && stored.bridgeToken.trim()) {
-    runtimeState.bridgeToken = stored.bridgeToken.trim();
   }
   if (typeof stored.paused === "boolean") {
     runtimeState.paused = stored.paused;

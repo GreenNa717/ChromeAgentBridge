@@ -31,19 +31,19 @@ function createChildFrameHudStub() {
 }
 
 (() => {
-  if (window.__AGY_CHROME_BRIDGE_LOADED__) {
+  if (window.__CAB_CHROME_BRIDGE_LOADED__) {
     let stillAlive = false;
     try {
       stillAlive =
-        typeof window.__AGY_CHROME_BRIDGE_PING__ === "function" &&
-        window.__AGY_CHROME_BRIDGE_PING__();
+        typeof window.__CAB_CHROME_BRIDGE_PING__ === "function" &&
+        window.__CAB_CHROME_BRIDGE_PING__();
     } catch {
       stillAlive = false;
     }
     if (stillAlive) return;
-    if (typeof window.__AGY_CHROME_BRIDGE_CLEANUP__ === "function") {
+    if (typeof window.__CAB_CHROME_BRIDGE_CLEANUP__ === "function") {
       try {
-        window.__AGY_CHROME_BRIDGE_CLEANUP__();
+        window.__CAB_CHROME_BRIDGE_CLEANUP__();
       } catch {
         // 忽略旧上下文清理异常
       }
@@ -51,11 +51,11 @@ function createChildFrameHudStub() {
   }
 
   // 兜底移除残留的历史 HUD 宿主节点
-  document.getElementById("agy-chrome-bridge-host")?.remove();
-  document.getElementById("agy-chrome-bridge-offset-style")?.remove();
+  document.getElementById("cab-bridge-host")?.remove();
+  document.getElementById("cab-bridge-offset-style")?.remove();
 
-  window.__AGY_CHROME_BRIDGE_LOADED__ = true;
-  window.__AGY_CHROME_BRIDGE_PING__ = () => {
+  window.__CAB_CHROME_BRIDGE_LOADED__ = true;
+  window.__CAB_CHROME_BRIDGE_PING__ = () => {
     try {
       return Boolean(chrome.runtime?.id);
     } catch {
@@ -127,7 +127,7 @@ function createChildFrameHudStub() {
   chrome.runtime.onMessage.addListener(onMessage);
 
     /** 释放扩展注入内容脚本与 HUD 监听器资源 */
-  window.__AGY_CHROME_BRIDGE_CLEANUP__ = () => {
+  window.__CAB_CHROME_BRIDGE_CLEANUP__ = () => {
     try {
       chrome.runtime.onMessage.removeListener(onMessage);
     } catch {
@@ -139,6 +139,6 @@ function createChildFrameHudStub() {
       hud.host?.remove();
       hud.pageOffsetStyle?.remove();
     }
-    window.__AGY_CHROME_BRIDGE_LOADED__ = false;
+    window.__CAB_CHROME_BRIDGE_LOADED__ = false;
   };
 })();

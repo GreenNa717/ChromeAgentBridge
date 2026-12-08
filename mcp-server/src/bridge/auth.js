@@ -114,8 +114,8 @@ export function authorizeUpgradeRequest(req, reqUrl, expectedToken) {
     if (origin !== "") {
       return { ok: false, status: 403, error: "Forbidden origin for MCP peer" };
     }
-  } else if (origin && !isExtensionOrigin(origin)) {
-    return { ok: false, status: 403, error: "Forbidden extension origin" };
+  } else if (!origin || !isExtensionOrigin(origin)) {
+    return { ok: false, status: 403, error: "Forbidden or missing extension origin" };
   }
 
   const token = extractRequestToken(req, reqUrl);

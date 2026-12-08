@@ -1,4 +1,5 @@
 import { LOCAL_BRIDGE_TOKEN } from "../config/local-token.js";
+import { compareSemver, isLoopbackUrl } from "../../../shared/semver.js";
 
 /**
  * Chrome 扩展弹窗前端交互控制器模块
@@ -306,47 +307,23 @@ class PopupController {
   }
 
   /**
-   * 由当前 WebSocket 地址推导本地桥接 HTTP 基地址
-   * @returns {string} HTTP 基地址
+   * 由当前 WebSocket 地址推导本机回环 HTTP 基地址（非回环地址拒绝携带鉴权 Token）
+   * @returns {{ baseUrl: string, isLoopback: boolean }} 基地址与是否回环标志
    */
   getBridgeHttpBase() {
     const raw = String(this.wsUrlInput?.value || "ws://127.0.0.1:18923").trim();
     try {
       const parsed = new URL(raw);
       const protocol = parsed.protocol === "wss:" ? "https:" : "http:";
-      return `${protocol}//${parsed.host}`;
+      const baseUrl = `${protocol}//${parsed.host}`;
+      return { baseUrl, isLoopback: isLoopbackUrl(baseUrl) };
     } catch {
-      return "http://127.0.0.1:18923";
+      return { baseUrl: "http://127.0.0.1:18923", isLoopback: true };
     }
   }
 
   /**
-   * 比较三段式语义版本号大小
-   * @param {string} a 版本 A
-   * @param {string} b 版本 B
-   * @returns {number} a > b 返回 1，a < b 返回 -1，否则返回 0
-   */
-  compareSemver(a, b) {
-    const pa = String(a || "0.0.0")
-      .replace(/^v/i, "")
-      .split(".")
-      .map((n) => Number.parseInt(n, 10) || 0);
-    const pb = String(b || "0.0.0")
-      .replace(/^v/i, "")
-      .split(".")
-      .map((n) => Number.parseInt(n, 10) || 0);
-    const len = Math.max(pa.length, pb.length, 3);
-    for (let i = 0; i < len; i += 1) {
-      const va = pa[i] || 0;
-      const vb = pb[i] || 0;
-      if (va > vb) return 1;
-      if (va < vb) return -1;
-    }
-    return 0;
-  }
-
-  /**
-   * 自动检测 GitHub 更新（优先复用本地 Hub `/update-check` 缓存接口，离线时回退直连 GitHub）
+   * 自动检测 GitHub 更新（优先复用本地回环 Hub `/update-check` 缓存接口，离线时回退直连 GitHub）
    * @param {boolean} [force] 是否强制跳过缓存立即刷新
    * @returns {Promise<void>}
    */
@@ -359,22 +336,25 @@ class PopupController {
     if (this.checkUpdateBtn) this.checkUpdateBtn.disabled = true;
 
     let info = null;
-    try {
-      const resp = await fetch(
-        `${this.getBridgeHttpBase()}/update-check${force ? "?force=1" : ""}`,
-        {
-          cache: "no-store",
-          headers: this.bridgeToken ? { Authorization: `Bearer ${this.bridgeToken}` } : {},
+    const bridgeTarget = this.getBridgeHttpBase();
+    if (bridgeTarget.isLoopback) {
+      try {
+        const resp = await fetch(
+          `${bridgeTarget.baseUrl}/update-check${force ? "?force=1" : ""}`,
+          {
+            cache: "no-store",
+            headers: this.bridgeToken ? { Authorization: `Bearer ${this.bridgeToken}` } : {},
+          }
+        );
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && typeof data === "object") {
+            info = { ...data, viaLocalHub: true };
+          }
         }
-      );
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data && typeof data === "object") {
-          info = { ...data, viaLocalHub: true };
-        }
+      } catch {
+        // 本地守护未启动时回退直接比对 GitHub package.json
       }
-    } catch {
-      // 本地守护未启动时回退直接比对 GitHub package.json
     }
 
     if (!info) {
@@ -386,7 +366,7 @@ class PopupController {
         if (!pkgResp.ok) throw new Error(`HTTP ${pkgResp.status}`);
         const remotePkg = await pkgResp.json();
         const latestVer = String(remotePkg?.version || localVer).trim();
-        const hasUpdate = this.compareSemver(latestVer, localVer) > 0;
+        const hasUpdate = compareSemver(latestVer, localVer) > 0;
         info = {
           ok: true,
           viaLocalHub: false,
@@ -460,14 +440,23 @@ class PopupController {
     if (this.dismissUpdateBtn) this.dismissUpdateBtn.disabled = true;
     this.updateStatusTextEl.textContent = "正在从 GitHub 拉取更新并重新构建，请稍候...";
 
+    const bridgeTarget = this.getBridgeHttpBase();
+    if (!bridgeTarget.isLoopback) {
+      this.updateStatusTextEl.textContent = "非本机回环地址，已禁止自动提交更新凭据";
+      if (this.checkUpdateBtn) this.checkUpdateBtn.disabled = false;
+      if (this.applyUpdateBtn) this.applyUpdateBtn.disabled = false;
+      if (this.dismissUpdateBtn) this.dismissUpdateBtn.disabled = false;
+      return;
+    }
+
     try {
-      const resp = await fetch(`${this.getBridgeHttpBase()}/update-apply`, {
+      const resp = await fetch(`${bridgeTarget.baseUrl}/update-apply`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           ...(this.bridgeToken ? { Authorization: `Bearer ${this.bridgeToken}` } : {}),
         },
-        body: JSON.stringify({ skipExe: true }),
+        body: JSON.stringify({ skipExe: false }),
       });
       const result = await resp.json();
       if (result.ok) {
@@ -491,11 +480,8 @@ class PopupController {
    * @returns {Promise<void>}
    */
   async init() {
-    const stored = await chrome.storage.local.get(["wsUrl", "bridgeToken"]);
+    const stored = await chrome.storage.local.get(["wsUrl"]);
     if (stored.wsUrl) this.wsUrlInput.value = stored.wsUrl;
-    if (typeof stored.bridgeToken === "string" && stored.bridgeToken.trim()) {
-      this.bridgeToken = stored.bridgeToken.trim();
-    }
     chrome.runtime.sendMessage({ type: "hud_get_state" }, (s) => this.render(s));
     this.checkForUpdates(false);
   }

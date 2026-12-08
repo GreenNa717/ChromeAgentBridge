@@ -88,7 +88,7 @@ export async function handleSetInputFiles(tabId, frameId, params, sendToTab, get
         if (shallowDoc?.root?.nodeId) {
           const queried = await chrome.debugger.sendCommand({ tabId }, "DOM.querySelector", {
             nodeId: shallowDoc.root.nodeId,
-            selector: `[data-agy-file-id="${tagged.token}"]`,
+            selector: `[data-cab-file-id="${tagged.token}"]`,
           });
           if (queried?.nodeId) {
             const desc = await chrome.debugger.sendCommand({ tabId }, "DOM.describeNode", {
@@ -107,7 +107,7 @@ export async function handleSetInputFiles(tabId, frameId, params, sendToTab, get
         depth: -1,
         pierce: true,
       });
-      const node = findTaggedDomNode(docRes?.root, "data-agy-file-id", tagged.token);
+      const node = findTaggedDomNode(docRes?.root, "data-cab-file-id", tagged.token);
       backendNodeId = node?.backendNodeId || null;
     }
 

@@ -40,6 +40,7 @@ function syncExtensionLocalToken() {
 const args = new Set(process.argv.slice(2));
 const jsOnly = args.has("--js-only");
 const exeOnly = args.has("--exe-only");
+const exePending = args.has("--exe-pending");
 const noReload = args.has("--no-reload");
 
 /**
@@ -173,7 +174,7 @@ function buildTrayExe() {
   const csc = findCscCompiler();
   const outDir = path.join(ROOT_DIR, "dist");
   fs.mkdirSync(outDir, { recursive: true });
-  const outExe = path.join(outDir, "ChromeAgentBridge.exe");
+  const outExe = path.join(outDir, exePending ? "ChromeAgentBridge.exe.pending" : "ChromeAgentBridge.exe");
 
   const trayDir = path.join(ROOT_DIR, "desktop-tray");
   const csFiles = fs
@@ -209,8 +210,10 @@ function buildTrayExe() {
     );
   }
 
-  // 注册 Windows 开始菜单快捷方式，保证 Windows 搜索立即可见
-  execFileSync(outExe, ["--register-shortcut"], { stdio: "inherit" });
+  // 注册 Windows 开始菜单快捷方式（生成 pending 镜像时跳过，由重启替换后再生效）
+  if (!exePending) {
+    execFileSync(outExe, ["--register-shortcut"], { stdio: "inherit" });
+  }
 
   const sizeKb = Math.round((fs.statSync(outExe).size / 1024) * 10) / 10;
   const dt = Math.round(performance.now() - t0);

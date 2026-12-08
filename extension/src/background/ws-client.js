@@ -11,6 +11,7 @@ import {
   persistAndBroadcastState,
 } from "../storage/state-store.js";
 import { getBrowserProfile } from "./browser-info.js";
+import { isLoopbackUrl } from "../../../shared/semver.js";
 
 /** 心跳周期（毫秒） */
 const HEARTBEAT_MS = 20000;
@@ -103,7 +104,7 @@ export class BridgeWsClient {
 
     try {
       const targetUrl = new URL(runtimeState.wsUrl);
-      if (runtimeState.bridgeToken) {
+      if (runtimeState.bridgeToken && isLoopbackUrl(targetUrl.toString())) {
         targetUrl.searchParams.set("token", runtimeState.bridgeToken);
       }
       const socket = new WebSocket(targetUrl.toString());

@@ -42,44 +42,44 @@ export function buildHudStylesheet() {
     :host {
       all: initial;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-      --agy-bg: ${HUD_THEME_PRESETS.dark.bg};
-      --agy-surface: ${HUD_THEME_PRESETS.dark.surface};
-      --agy-border: ${HUD_THEME_PRESETS.dark.border};
-      --agy-text: ${HUD_THEME_PRESETS.dark.text};
-      --agy-muted: ${HUD_THEME_PRESETS.dark.muted};
-      --agy-btn-bg: ${HUD_THEME_PRESETS.dark.btnBg};
-      --agy-btn-hover: ${HUD_THEME_PRESETS.dark.btnHover};
-      --agy-accent: #2563eb;
+      --cab-bg: ${HUD_THEME_PRESETS.dark.bg};
+      --cab-surface: ${HUD_THEME_PRESETS.dark.surface};
+      --cab-border: ${HUD_THEME_PRESETS.dark.border};
+      --cab-text: ${HUD_THEME_PRESETS.dark.text};
+      --cab-muted: ${HUD_THEME_PRESETS.dark.muted};
+      --cab-btn-bg: ${HUD_THEME_PRESETS.dark.btnBg};
+      --cab-btn-hover: ${HUD_THEME_PRESETS.dark.btnHover};
+      --cab-accent: #2563eb;
     }
     * { box-sizing: border-box; }
 
     /* 基础元素定位框（简洁实线边框，无霓虹炫光特效） */
-    #agy-highlight {
+    #cab-highlight {
       position: fixed;
       pointer-events: none;
-      border: 2px solid var(--agy-accent);
+      border: 2px solid var(--cab-accent);
       border-radius: 6px;
       background: rgba(37, 99, 235, 0.08);
       opacity: 0;
       transition: opacity 100ms ease;
     }
-    #agy-highlight.visible { opacity: 1; }
+    #cab-highlight.visible { opacity: 1; }
 
     /* Set-of-Mark 截图临时视觉编号层 */
-    #agy-som-layer {
+    #cab-som-layer {
       position: fixed;
       inset: 0;
       pointer-events: none;
       display: none;
     }
-    #agy-som-layer.visible { display: block; }
-    .agy-som-box {
+    #cab-som-layer.visible { display: block; }
+    .cab-som-box {
       position: fixed;
       border: 1.5px solid #ef4444;
       background: rgba(239, 68, 68, 0.06);
       border-radius: 3px;
     }
-    .agy-som-tag {
+    .cab-som-tag {
       position: absolute;
       top: -15px;
       left: -1px;
@@ -94,11 +94,11 @@ export function buildHudStylesheet() {
       white-space: nowrap;
     }
 
-    #agy-highlight-badge {
+    #cab-highlight-badge {
       position: absolute;
       left: 0;
       top: -24px;
-      background: var(--agy-accent);
+      background: var(--cab-accent);
       color: #ffffff;
       font-size: 11px;
       font-weight: 600;
@@ -113,7 +113,7 @@ export function buildHudStylesheet() {
     }
 
     /* 持久虚拟光标（简洁提示，无投影炫光） */
-    #agy-cursor {
+    #cab-cursor {
       position: fixed;
       top: 0;
       left: 0;
@@ -125,17 +125,17 @@ export function buildHudStylesheet() {
       align-items: flex-start;
       gap: 4px;
     }
-    #agy-cursor.dragging { transition: none; }
-    #agy-cursor.visible { opacity: 1; }
-    #agy-cursor.paused { opacity: 0.72; }
+    #cab-cursor.dragging { transition: none; }
+    #cab-cursor.visible { opacity: 1; }
+    #cab-cursor.paused { opacity: 0.72; }
 
-    #agy-cursor-tag {
+    #cab-cursor-tag {
       margin-top: 14px;
       padding: 3px 8px;
       border-radius: 4px;
-      background: var(--agy-bg);
-      border: 1px solid var(--agy-border);
-      color: var(--agy-text);
+      background: var(--cab-bg);
+      border: 1px solid var(--cab-border);
+      color: var(--cab-text);
       font-size: 10px;
       font-weight: 600;
       white-space: nowrap;
@@ -144,24 +144,24 @@ export function buildHudStylesheet() {
       text-overflow: ellipsis;
       text-align: center;
     }
-    #agy-cursor.paused #agy-cursor-tag {
+    #cab-cursor.paused #cab-cursor-tag {
       border-color: #d97706;
       color: #d97706;
     }
 
     /* 停靠状态栏 / 侧栏 */
-    #agy-hud {
+    #cab-hud {
       position: fixed;
       pointer-events: auto;
-      background: var(--agy-bg);
-      color: var(--agy-text);
+      background: var(--cab-bg);
+      color: var(--cab-text);
       font-size: 12px;
       display: flex;
       z-index: 2147483647;
     }
-    #agy-hud.hidden { display: none; }
+    #cab-hud.hidden { display: none; }
 
-    #agy-hud.dock-bottom {
+    #cab-hud.dock-bottom {
       left: 0;
       right: 0;
       bottom: 0;
@@ -171,10 +171,10 @@ export function buildHudStylesheet() {
       justify-content: space-between;
       padding: 0 14px;
       gap: 12px;
-      border-top: 1px solid var(--agy-border);
+      border-top: 1px solid var(--cab-border);
     }
 
-    #agy-hud.dock-top {
+    #cab-hud.dock-top {
       left: 0;
       right: 0;
       top: 0;
@@ -184,93 +184,93 @@ export function buildHudStylesheet() {
       justify-content: space-between;
       padding: 0 14px;
       gap: 12px;
-      border-bottom: 1px solid var(--agy-border);
+      border-bottom: 1px solid var(--cab-border);
     }
 
-    #agy-hud.dock-right {
+    #cab-hud.dock-right {
       top: 0;
       right: 0;
       bottom: 0;
       width: ${SIDEBAR_WIDTH}px;
       flex-direction: column;
       align-items: stretch;
-      border-left: 1px solid var(--agy-border);
+      border-left: 1px solid var(--cab-border);
     }
 
-    #agy-hud-main {
+    #cab-hud-main {
       display: flex;
       align-items: center;
       gap: 12px;
       min-width: 0;
       flex: 1;
     }
-    #agy-hud.dock-right #agy-hud-main {
+    #cab-hud.dock-right #cab-hud-main {
       flex-direction: column;
       align-items: center;
       text-align: center;
       flex: 0 0 auto;
       padding: 14px;
-      border-bottom: 1px solid var(--agy-border);
+      border-bottom: 1px solid var(--cab-border);
       gap: 8px;
     }
 
-    .agy-title-wrap {
+    .cab-title-wrap {
       display: flex;
       align-items: center;
       justify-content: center;
       gap: 8px;
       font-weight: 600;
       font-size: 12px;
-      color: var(--agy-text);
+      color: var(--cab-text);
       flex-shrink: 0;
     }
 
-    .agy-dot {
+    .cab-dot {
       width: 8px;
       height: 8px;
       border-radius: 50%;
       background: #64748b;
       flex-shrink: 0;
     }
-    .agy-dot.idle { background: #16a34a; }
-    .agy-dot.working, .agy-dot.thinking { background: var(--agy-accent); }
-    .agy-dot.done { background: #0284c7; }
-    .agy-dot.paused { background: #d97706; }
-    .agy-dot.error { background: #dc2626; }
-    .agy-dot.offline { background: #64748b; }
+    .cab-dot.idle { background: #16a34a; }
+    .cab-dot.working, .cab-dot.thinking { background: var(--cab-accent); }
+    .cab-dot.done { background: #0284c7; }
+    .cab-dot.paused { background: #d97706; }
+    .cab-dot.error { background: #dc2626; }
+    .cab-dot.offline { background: #64748b; }
 
-    #agy-current-msg {
+    #cab-current-msg {
       font-size: 12px;
-      color: var(--agy-muted);
+      color: var(--cab-muted);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
       min-width: 0;
     }
-    #agy-hud.dock-right #agy-current-msg {
+    #cab-hud.dock-right #cab-current-msg {
       white-space: normal;
       word-break: break-word;
       line-height: 1.5;
       text-align: center;
     }
 
-    .agy-actions {
+    .cab-actions {
       display: flex;
       align-items: center;
       justify-content: center;
       gap: 8px;
       flex-shrink: 0;
     }
-    #agy-hud.dock-right .agy-actions {
+    #cab-hud.dock-right .cab-actions {
       padding: 12px;
-      border-bottom: 1px solid var(--agy-border);
+      border-bottom: 1px solid var(--cab-border);
       flex-wrap: wrap;
     }
 
-    .agy-btn {
-      border: 1px solid var(--agy-border);
-      background: var(--agy-btn-bg);
-      color: var(--agy-text);
+    .cab-btn {
+      border: 1px solid var(--cab-border);
+      background: var(--cab-btn-bg);
+      color: var(--cab-text);
       font-size: 11px;
       padding: 5px 10px;
       border-radius: 6px;
@@ -279,65 +279,65 @@ export function buildHudStylesheet() {
       white-space: nowrap;
       text-align: center;
     }
-    .agy-btn:hover { background: var(--agy-btn-hover); }
-    .agy-btn.pause { border-color: #d97706; color: #d97706; }
-    .agy-btn.resume { border-color: #16a34a; color: #16a34a; }
+    .cab-btn:hover { background: var(--cab-btn-hover); }
+    .cab-btn.pause { border-color: #d97706; color: #d97706; }
+    .cab-btn.resume { border-color: #16a34a; color: #16a34a; }
 
-    #agy-log-panel {
+    #cab-log-panel {
       display: none;
       flex-direction: column;
       gap: 6px;
       padding: 12px 14px;
       overflow-y: auto;
     }
-    #agy-hud.dock-right #agy-log-panel {
+    #cab-hud.dock-right #cab-log-panel {
       display: flex;
       flex: 1;
     }
-    #agy-hud.dock-bottom #agy-log-panel.open {
+    #cab-hud.dock-bottom #cab-log-panel.open {
       display: flex;
       position: fixed;
       right: 14px;
       bottom: ${BAR_HEIGHT + 8}px;
       width: 360px;
       max-height: 240px;
-      background: var(--agy-bg);
-      border: 1px solid var(--agy-border);
+      background: var(--cab-bg);
+      border: 1px solid var(--cab-border);
       border-radius: 8px;
     }
-    #agy-hud.dock-top #agy-log-panel.open {
+    #cab-hud.dock-top #cab-log-panel.open {
       display: flex;
       position: fixed;
       right: 14px;
       top: ${BAR_HEIGHT + 8}px;
       width: 360px;
       max-height: 240px;
-      background: var(--agy-bg);
-      border: 1px solid var(--agy-border);
+      background: var(--cab-bg);
+      border: 1px solid var(--cab-border);
       border-radius: 8px;
     }
 
-    .agy-log-header {
+    .cab-log-header {
       display: flex;
       justify-content: space-between;
       align-items: center;
       font-size: 11px;
-      color: var(--agy-muted);
+      color: var(--cab-muted);
       margin-bottom: 4px;
     }
 
-    .agy-log-item {
+    .cab-log-item {
       display: flex;
       gap: 8px;
       font-size: 11px;
       line-height: 1.4;
-      color: var(--agy-text);
+      color: var(--cab-text);
     }
-    .agy-log-ts {
-      color: var(--agy-muted);
+    .cab-log-ts {
+      color: var(--cab-muted);
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       flex-shrink: 0;
     }
-    .agy-log-text { word-break: break-word; }
+    .cab-log-text { word-break: break-word; }
   `;
 }

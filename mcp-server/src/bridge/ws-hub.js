@@ -45,6 +45,8 @@ export class BridgeHubManager {
     this.peerRouteMap = new Map();
     /** Peer 模式下连向 Hub 的 WebSocket 客户端 */
     this.peerSocket = null;
+    /** Peer 模式下感知的 Hub 是否已挂载扩展连接 */
+    this.peerHasExtensions = false;
     /** Peer 模式重连定时器 */
     this.peerReconnectTimer = null;
     /** 最近一次扩展接入时间 */
@@ -74,11 +76,10 @@ export class BridgeHubManager {
   }
 
   /**
-   * 唤醒所有正在等待桥接通道就绪的调用方
+   * 唤醒当前所有正在等待桥接通道就绪的调用方（仅在条件满足时由 waiter 自行移除，避免误丢未就绪等待者）
    */
   notifyReady() {
-    while (this.readyWaiters.length > 0) {
-      const waiter = this.readyWaiters.shift();
+    for (const waiter of [...this.readyWaiters]) {
       waiter?.();
     }
   }
@@ -297,6 +298,7 @@ export class BridgeHubManager {
     this.lastHeartbeatAt = initial.lastHeartbeatAt;
     console.error(`[chrome-agent-bridge] 浏览器扩展已连接 [${initial.browserId}]: ${initial.connectedAt}`);
     this.notifyReady();
+    this.broadcastExtensionsStateToPeers();
 
     ws.on("message", (raw) => {
       let msg;
@@ -356,6 +358,7 @@ export class BridgeHubManager {
       const closedId = this.registry.removeSocket(ws);
       if (!closedId) return;
       console.error(`[chrome-agent-bridge] 浏览器扩展已断开 [${closedId}]`);
+      this.broadcastExtensionsStateToPeers();
 
       this.rejectAllPending(
         `Browser extension "${closedId}" disconnected while executing command.`,
@@ -385,6 +388,26 @@ export class BridgeHubManager {
   }
 
   /**
+   * 将当前 Hub 下游浏览器扩展在线状态同步通知全部 Peer 客户端
+   */
+  broadcastExtensionsStateToPeers() {
+    if (this.peerClients.size === 0) return;
+    const payload = JSON.stringify({
+      type: "hub_extensions_state",
+      connected: this.registry.browsers.size > 0,
+    });
+    for (const peerClient of this.peerClients) {
+      if (peerClient.readyState === WebSocket.OPEN) {
+        try {
+          peerClient.send(payload);
+        } catch {
+          // 忽略断开异常
+        }
+      }
+    }
+  }
+
+  /**
    * 处理带独立会话标识的 MCP Peer 连接
    * @param {WebSocket} peerWs Peer Socket
    * @param {string} peerSessionId 该 Peer 的隔离会话 ID
@@ -396,6 +419,17 @@ export class BridgeHubManager {
       peerWs.isAlive = true;
     });
     console.error(`[chrome-agent-bridge] MCP Peer 已连入 [${peerSessionId}]（当前总数: ${this.peerClients.size}）`);
+
+    try {
+      peerWs.send(
+        JSON.stringify({
+          type: "hub_extensions_state",
+          connected: this.registry.browsers.size > 0,
+        })
+      );
+    } catch {
+      // 忽略瞬时关闭异常
+    }
 
     peerWs.on("message", (raw) => {
       let msg;
@@ -550,6 +584,14 @@ export class BridgeHubManager {
         return;
       }
 
+      if (msg.type === "hub_extensions_state") {
+        this.peerHasExtensions = Boolean(msg.connected);
+        if (this.peerHasExtensions) {
+          this.notifyReady();
+        }
+        return;
+      }
+
       if (msg.type === "response" && msg.requestId) {
         const pending = this.pendingRequests.get(msg.requestId);
         if (!pending) return;
@@ -567,6 +609,7 @@ export class BridgeHubManager {
     ws.on("close", () => {
       if (this.peerSocket !== ws) return;
       this.peerSocket = null;
+      this.peerHasExtensions = false;
       this.rejectAllPending("Hub connection closed; reconnecting...");
       if (!this.stopping && !this.peerReconnectTimer) {
         const jitter = Math.floor(Math.random() * 120);
@@ -583,13 +626,25 @@ export class BridgeHubManager {
   }
 
   /**
-   * 判断当前桥接通道是否就绪
+   * 判断当前桥接通道是否就绪（Peer 模式要求同步感知 Hub 下游存在已连接扩展）
    * @returns {boolean} 是否可发送指令
    */
   isBridgeReady() {
     if (this.mode === "hub") {
       return Boolean(this.registry.resolveBrowserEntry(undefined, this.sessionId));
     }
+    if (this.mode === "peer") {
+      return Boolean(this.peerSocket && this.peerSocket.readyState === WebSocket.OPEN && this.peerHasExtensions);
+    }
+    return false;
+  }
+
+  /**
+   * 判断内部通道（不含扩展要求）是否已可供 Hub 元信息查询
+   * @returns {boolean}
+   */
+  isTransportConnected() {
+    if (this.mode === "hub") return true;
     if (this.mode === "peer") {
       return Boolean(this.peerSocket && this.peerSocket.readyState === WebSocket.OPEN);
     }
@@ -599,10 +654,12 @@ export class BridgeHubManager {
   /**
    * 等待桥接通道就绪
    * @param {number} [waitMs] 最大阻塞毫秒数
+   * @param {boolean} [requireExtension=true] 是否要求同时已有扩展在线
    * @returns {Promise<void>}
    */
-  ensureBridgeReady(waitMs = this.config.bridgeReadyWaitMs) {
-    if (this.isBridgeReady()) {
+  ensureBridgeReady(waitMs = this.config.bridgeReadyWaitMs, requireExtension = true) {
+    const readyNow = requireExtension ? this.isBridgeReady() : this.isTransportConnected();
+    if (readyNow) {
       return Promise.resolve();
     }
     if (this.lastNetworkError && this.mode === "starting") {
@@ -613,7 +670,8 @@ export class BridgeHubManager {
 
     return new Promise((resolve, reject) => {
       const onReady = () => {
-        if (!this.isBridgeReady()) return;
+        const ok = requireExtension ? this.isBridgeReady() : this.isTransportConnected();
+        if (!ok) return;
         clearTimeout(timer);
         const idx = this.readyWaiters.indexOf(onReady);
         if (idx !== -1) this.readyWaiters.splice(idx, 1);
@@ -635,12 +693,15 @@ export class BridgeHubManager {
   }
 
   /**
-   * 列出当前在线浏览器列表（`isDefault` 按当前 MCP 会话视角计算）
+   * 列出当前在线浏览器列表（不因无扩展连接而阻塞 1.5s，仅在刚启动瞬间短暂等待监听完成）
    * @returns {Promise<Record<string, any>>} 浏览器列表与默认选择
    */
   async listBrowsers() {
-    if (!this.isBridgeReady()) {
-      await this.ensureBridgeReady(1500).catch(() => {});
+    if (this.mode === "starting") {
+      const startDeadline = Date.now() + 250;
+      while (this.mode === "starting" && Date.now() < startDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
     }
     if (this.mode === "hub") {
       return {
@@ -675,7 +736,13 @@ export class BridgeHubManager {
    * @returns {Promise<any>} 执行结果
    */
   async callExtension(action, params = {}, timeoutMs = this.config.defaultTimeoutMs) {
-    await this.ensureBridgeReady();
+    const isMetaAction =
+      action === "__peer_status__" || action === "__list_browsers__" || action === "__select_browser__";
+    if (!isMetaAction) {
+      await this.ensureBridgeReady(this.config.bridgeReadyWaitMs, true);
+    } else if (!this.isTransportConnected()) {
+      await this.ensureBridgeReady(1500, false).catch(() => {});
+    }
 
     const cleanParams = params && typeof params === "object" ? { ...params } : {};
     const targetBrowser =

@@ -11,10 +11,12 @@ import {
   schedulePersistAndBroadcast,
   authorizeTab,
   isTabAuthorized,
+  consumeProtectedTabApproval,
 } from "../storage/state-store.js";
 import { detachDebugger } from "./cdp-core.js";
 import {
   assignTabToBridgeGroup,
+  enforceNavigationUrlProtection,
   enforceTabIsolation,
   resolveTab,
   sendToTabContent,
@@ -31,10 +33,13 @@ export async function handleTabToolAction(action, params) {
   switch (action) {
     case "list_tabs": {
       const tabs = await chrome.tabs.query({});
+      const visibleTabs = runtimeState.allowedTabsOnly
+        ? tabs.filter((t) => isTabAuthorized(t.id))
+        : tabs;
       return {
         lastControlledTabId: runtimeState.lastControlledTabId,
         allowedTabsOnly: runtimeState.allowedTabsOnly,
-        tabs: tabs.map((t) => ({
+        tabs: visibleTabs.map((t) => ({
           tabId: t.id,
           windowId: t.windowId,
           active: t.active,
@@ -53,7 +58,10 @@ export async function handleTabToolAction(action, params) {
       const maxResults = Math.max(1, Math.min(50, params.maxResults ?? 15));
       const needle = caseSensitive ? query : query.toLowerCase();
 
-      const allTabs = await chrome.tabs.query({});
+      const rawTabs = await chrome.tabs.query({});
+      const allTabs = runtimeState.allowedTabsOnly
+        ? rawTabs.filter((t) => isTabAuthorized(t.id))
+        : rawTabs;
       const matches = [];
       const needContentCheck = [];
 
@@ -128,6 +136,7 @@ export async function handleTabToolAction(action, params) {
     }
 
     case "open_tab": {
+      await enforceNavigationUrlProtection(params.url);
       pushActionLog("working", `正在打开新标签页: ${params.url}`);
       schedulePersistAndBroadcast(0);
       const created = await chrome.tabs.create({
@@ -139,7 +148,10 @@ export async function handleTabToolAction(action, params) {
         await assignTabToBridgeGroup(created.id);
       }
       runtimeState.lastControlledTabId = created.id;
-      const loaded = await waitForTabLoad(created.id, 15000, params.waitUntil || "load");
+      const loaded = await waitForTabLoad(created.id, 15000, params.waitUntil || "load", {
+        expectNavigation: false,
+      });
+      consumeProtectedTabApproval(created.id);
       pushActionLog("done", `已打开: ${loaded.title || loaded.url || params.url}`);
       schedulePersistAndBroadcast();
       return {
@@ -152,10 +164,16 @@ export async function handleTabToolAction(action, params) {
     case "navigate": {
       const tab = await resolveTab(params.tabId);
       enforceTabIsolation(tab);
+      await enforceNavigationUrlProtection(params.url, tab.id);
       pushActionLog("working", `正在跳转: ${params.url}`);
       schedulePersistAndBroadcast(0);
+      const previousUrl = tab.url || "";
       await chrome.tabs.update(tab.id, { url: params.url });
-      const loaded = await waitForTabLoad(tab.id, 15000, params.waitUntil || "load");
+      const loaded = await waitForTabLoad(tab.id, 15000, params.waitUntil || "load", {
+        expectNavigation: true,
+        previousUrl,
+      });
+      consumeProtectedTabApproval(tab.id);
       pushActionLog("done", `已加载: ${loaded.title || loaded.url || params.url}`);
       schedulePersistAndBroadcast();
       return {
@@ -171,7 +189,10 @@ export async function handleTabToolAction(action, params) {
       pushActionLog("working", `正在刷新页面: ${tab.title || tab.url}`);
       schedulePersistAndBroadcast(0);
       await chrome.tabs.reload(tab.id, { bypassCache: Boolean(params.bypassCache) });
-      const loaded = await waitForTabLoad(tab.id, 15000, params.waitUntil || "load");
+      const loaded = await waitForTabLoad(tab.id, 15000, params.waitUntil || "load", {
+        expectNavigation: true,
+        previousUrl: tab.url || "",
+      });
       pushActionLog("done", `已刷新: ${loaded.title || loaded.url}`);
       schedulePersistAndBroadcast();
       return {
@@ -188,12 +209,16 @@ export async function handleTabToolAction(action, params) {
       const dir = params.direction === "forward" ? "forward" : "back";
       pushActionLog("working", dir === "forward" ? "正在前进历史页..." : "正在后退历史页...");
       schedulePersistAndBroadcast(0);
+      const previousUrl = tab.url || "";
       if (dir === "forward") {
         await chrome.tabs.goForward(tab.id);
       } else {
         await chrome.tabs.goBack(tab.id);
       }
-      const loaded = await waitForTabLoad(tab.id, 8000);
+      const loaded = await waitForTabLoad(tab.id, 8000, "load", {
+        expectNavigation: true,
+        previousUrl,
+      });
       pushActionLog("done", `已导航到: ${loaded.title || loaded.url}`);
       schedulePersistAndBroadcast();
       return {

@@ -41,6 +41,8 @@ ChromeAgentBridge/
 │     ├─ content/             # hud / snapshot (O(N) Shadow DOM) / dom-actions / dom-events / dom-drag
 │     └─ popup/               # 扩展弹窗控制界面
 ├─ desktop-tray/              # 原生轻量 Windows 托盘程序 C# 源码（ProcessRunner / BridgeProcessManager / MainForm）
+├─ shared/                    # 前后端共享工具（Semver 比对与本机回环 URL 校验）
+├─ tests/                     # 基于 node:test 的自动化回归测试套
 └─ scripts/build.mjs          # 一键编译（需在首次克隆后运行以生成 dist/ 与本地 Token）
 ```
 
@@ -106,10 +108,11 @@ ChromeAgentBridge/
 
 > 仓库已将编译产物（`dist/`、`extension/dist/`、`mcp-server/dist/`）与本机随机鉴权文件移出 Git 跟踪，首次克隆或拉取后请先安装依赖并构建一次。
 
-1. **安装依赖并编译前后端与 Windows `.exe`**：
+1. **安装依赖、运行测试与编译前后端及 Windows `.exe`**：
    ```bash
    npm install
    npm --prefix mcp-server install
+   npm test
    npm run build
    ```
    > 构建脚本会自动生成本机共享鉴权 Token 并写入扩展配置；若后续仅修改 JS 或 C# 源码，可分别执行 `npm run build:js` 或 `npm run build:exe`。

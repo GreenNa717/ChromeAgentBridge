@@ -174,7 +174,26 @@ namespace ChromeAgentBridgeTray
                                 _updateStatusLabel.Text = _latestUpdate.Reason;
                                 RefreshUpdateControlsStyle();
                                 RefreshStatus();
-                                MessageBox.Show(this, applyRes.Message ?? "更新完成！", "更新成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                                if (applyRes.ExePendingRestart && !string.IsNullOrEmpty(applyRes.ExePendingPath))
+                                {
+                                    DialogResult restartNow = MessageBox.Show(
+                                        this,
+                                        (applyRes.Message ?? "新版程序已准备就绪。") + "\n\n是否立即自动重启托盘程序以应用桌面端更新？",
+                                        "需要重启托盘生效",
+                                        MessageBoxButtons.YesNo,
+                                        MessageBoxIcon.Information
+                                    );
+                                    if (restartNow == DialogResult.Yes)
+                                    {
+                                        _manager.ScheduleSelfExeSwapAndRestart(applyRes.ExePendingPath, Application.ExecutablePath);
+                                        if (_onExitRequested != null) _onExitRequested();
+                                        return;
+                                    }
+                                }
+                                else
+                                {
+                                    MessageBox.Show(this, applyRes.Message ?? "更新完成！", "更新成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                                }
                             }
                             else
                             {

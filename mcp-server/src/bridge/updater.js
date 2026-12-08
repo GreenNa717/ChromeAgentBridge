@@ -11,6 +11,10 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { compareSemver } from "../../../shared/semver.js";
+import { getBridgeDataDir } from "./auth.js";
+
+export { compareSemver };
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(MODULE_DIR, "..", "..", "..");
@@ -18,6 +22,7 @@ const DEFAULT_GITHUB_OWNER = "GreenNa717";
 const DEFAULT_GITHUB_REPO = "ChromeAgentBridge";
 const DEFAULT_BRANCH = "main";
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const NPM_BIN = process.platform === "win32" ? "npm.cmd" : "npm";
 
 /**
  * 异步执行外部子进程并收集标准输出
@@ -35,6 +40,7 @@ function runCommand(command, args, options = {}) {
         cwd: options.cwd || PROJECT_ROOT,
         timeout: options.timeoutMs || 15000,
         windowsHide: true,
+        shell: options.shell === true,
         maxBuffer: 4 * 1024 * 1024,
       },
       (err, stdout, stderr) => {
@@ -47,31 +53,6 @@ function runCommand(command, args, options = {}) {
       }
     );
   });
-}
-
-/**
- * 解析标准三段式语义版本号大小（a > b 返回 1，a < b 返回 -1，相等返回 0）
- * @param {string} versionA 版本 A
- * @param {string} versionB 版本 B
- * @returns {number} 比较结果
- */
-export function compareSemver(versionA, versionB) {
-  const pa = String(versionA || "0.0.0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => Number.parseInt(n, 10) || 0);
-  const pb = String(versionB || "0.0.0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => Number.parseInt(n, 10) || 0);
-  const len = Math.max(pa.length, pb.length, 3);
-  for (let i = 0; i < len; i += 1) {
-    const va = pa[i] || 0;
-    const vb = pb[i] || 0;
-    if (va > vb) return 1;
-    if (va < vb) return -1;
-  }
-  return 0;
 }
 
 /**
@@ -117,16 +98,90 @@ export class UpdateManager {
   /**
    * 初始化更新管理器
    * @param {string} [projectRoot] 仓库根目录路径
+   * @param {string} [cacheFilePath] 磁盘缓存文件绝对路径（默认置于用户目录）
    */
-  constructor(projectRoot = PROJECT_ROOT) {
+  constructor(projectRoot = PROJECT_ROOT, cacheFilePath = path.join(getBridgeDataDir(), "update-cache.json")) {
     /** 仓库根目录 */
     this.projectRoot = projectRoot;
+    /** 磁盘缓存文件（跨短命 CLI 子进程共享 10 分钟 GitHub 查询结果） */
+    this.cacheFilePath = cacheFilePath;
     /** 最近一次更新检测缓存结果 */
     this.cachedResult = null;
     /** 最近一次成功检测时间戳 */
     this.cachedAt = 0;
     /** 防止并发触发更新的互斥 Promise */
     this.applyingPromise = null;
+  }
+
+  /**
+   * 从磁盘读取仍在 10 分钟有效期内的检测缓存（并校验本地分支/提交是否未发生切换）
+   * @param {string} branch 当前分支
+   * @param {string} currentCommitShort 当前短提交哈希
+   * @returns {Record<string, any> | null} 命中缓存时返回结果
+   */
+  readPersistentCache(branch, currentCommitShort) {
+    const now = Date.now();
+    if (
+      this.cachedResult &&
+      now - this.cachedAt < CACHE_TTL_MS &&
+      this.cachedResult.branch === branch &&
+      this.cachedResult.currentCommit === currentCommitShort
+    ) {
+      return { ...this.cachedResult, cached: true };
+    }
+
+    try {
+      if (!fs.existsSync(this.cacheFilePath)) return null;
+      const disk = JSON.parse(fs.readFileSync(this.cacheFilePath, "utf8"));
+      if (
+        disk &&
+        typeof disk.cachedAt === "number" &&
+        now - disk.cachedAt < CACHE_TTL_MS &&
+        disk.result &&
+        disk.result.branch === branch &&
+        disk.result.currentCommit === currentCommitShort
+      ) {
+        this.cachedResult = disk.result;
+        this.cachedAt = disk.cachedAt;
+        return { ...disk.result, cached: true };
+      }
+    } catch {
+      // 忽略损坏缓存文件
+    }
+    return null;
+  }
+
+  /**
+   * 将成功检测的结果写入磁盘缓存
+   */
+  writePersistentCache(result, cachedAt) {
+    this.cachedResult = result;
+    this.cachedAt = cachedAt;
+    try {
+      fs.mkdirSync(path.dirname(this.cacheFilePath), { recursive: true });
+      fs.writeFileSync(
+        this.cacheFilePath,
+        JSON.stringify({ cachedAt, result }),
+        "utf8"
+      );
+    } catch {
+      // 忽略磁盘缓存写入失败
+    }
+  }
+
+  /**
+   * 清空内存与磁盘更新缓存
+   */
+  clearCache() {
+    this.cachedResult = null;
+    this.cachedAt = 0;
+    try {
+      if (fs.existsSync(this.cacheFilePath)) {
+        fs.unlinkSync(this.cacheFilePath);
+      }
+    } catch {
+      // 忽略删除异常
+    }
   }
 
   /**
@@ -234,12 +289,13 @@ export class UpdateManager {
    */
   async checkForUpdates(options = {}) {
     const force = Boolean(options?.force);
-    const now = Date.now();
-    if (!force && this.cachedResult && now - this.cachedAt < CACHE_TTL_MS) {
-      return { ...this.cachedResult, cached: true };
+    const local = await this.getLocalRepoInfo();
+    if (!force) {
+      const hit = this.readPersistentCache(local.branch, local.currentCommitShort);
+      if (hit) return hit;
     }
 
-    const local = await this.getLocalRepoInfo();
+    const now = Date.now();
     const repoUrl = `https://github.com/${local.owner}/${local.repo}`;
     const apiCommitUrl = `https://api.github.com/repos/${local.owner}/${local.repo}/commits/${encodeURIComponent(local.branch)}`;
     const rawPkgUrl = `https://raw.githubusercontent.com/${local.owner}/${local.repo}/${encodeURIComponent(local.branch)}/package.json`;
@@ -343,8 +399,7 @@ export class UpdateManager {
       reason,
     };
 
-    this.cachedResult = result;
-    this.cachedAt = now;
+    this.writePersistentCache(result, now);
     return result;
   }
 
@@ -367,27 +422,34 @@ export class UpdateManager {
   }
 
   /**
-   * 检测两次提交之间桌面托盘 C# 源码是否存在变更
-   * @param {string} fromCommit 起始提交 SHA
-   * @param {string} toCommit 目标提交 SHA
-   * @returns {Promise<boolean>} 是否涉及 `desktop-tray/` 修改
+   * 检测两次提交之间依赖清单或托盘 C# 源码是否发生变化
+   * @param {string} fromCommit 起始提交
+   * @param {string} toCommit 目标提交
+   * @returns {Promise<{ rootDeps: boolean, mcpDeps: boolean, trayChanged: boolean }>}
    */
-  async hasTraySourceChanges(fromCommit, toCommit) {
-    if (!fromCommit || !toCommit || fromCommit === toCommit) return false;
+  async detectUpdateScopes(fromCommit, toCommit) {
+    if (!fromCommit || !toCommit || fromCommit === toCommit) {
+      return { rootDeps: false, mcpDeps: false, trayChanged: false };
+    }
     try {
       const diffRes = await runCommand(
         "git",
-        ["diff", "--name-only", `${fromCommit}..${toCommit}`, "--", "desktop-tray/"],
+        ["diff", "--name-only", `${fromCommit}..${toCommit}`],
         { cwd: this.projectRoot, timeoutMs: 5000 }
       );
-      return diffRes.stdout.trim().length > 0;
+      const changedFiles = diffRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      return {
+        rootDeps: changedFiles.some((f) => f === "package.json" || f === "package-lock.json"),
+        mcpDeps: changedFiles.some((f) => f === "mcp-server/package.json" || f === "mcp-server/package-lock.json"),
+        trayChanged: changedFiles.some((f) => f.startsWith("desktop-tray/")),
+      };
     } catch {
-      return true;
+      return { rootDeps: true, mcpDeps: true, trayChanged: true };
     }
   }
 
   /**
-   * 执行实际 Git 快进拉取与最小必要构建流水线
+   * 执行实际 Git 快进拉取、按需同步 npm 依赖与智能构建流水线
    * @param {{ skipExe?: boolean }} [options] 执行选项
    * @returns {Promise<Record<string, any>>} 执行结果
    */
@@ -416,37 +478,63 @@ export class UpdateManager {
 
     const after = await this.getLocalRepoInfo();
     const changed = after.currentCommit !== before.currentCommit || after.currentVersion !== before.currentVersion;
-    let trayNeedsManualRebuild = false;
+    let exePendingRestart = false;
+    let exePendingPath = "";
 
     if (changed) {
-      const trayChanged = await this.hasTraySourceChanges(before.currentCommit, after.currentCommit);
-      const shouldSkipExe = Boolean(options.skipExe) || !trayChanged;
-      const buildArgs = [path.join(this.projectRoot, "scripts", "build.mjs")];
-      if (shouldSkipExe) {
-        buildArgs.push("--js-only");
-        trayNeedsManualRebuild = trayChanged && Boolean(options.skipExe);
+      const scopes = await this.detectUpdateScopes(before.currentCommit, after.currentCommit);
+      if (scopes.rootDeps) {
+        await runCommand(NPM_BIN, ["install"], { cwd: this.projectRoot, timeoutMs: 60000, shell: true });
+      }
+      if (scopes.mcpDeps) {
+        await runCommand(NPM_BIN, ["--prefix", "mcp-server", "install"], { cwd: this.projectRoot, timeoutMs: 60000, shell: true });
       }
 
-      await runCommand(process.execPath, buildArgs, {
-        cwd: this.projectRoot,
-        timeoutMs: 60000,
-      });
+      const buildScript = path.join(this.projectRoot, "scripts", "build.mjs");
+      if (!scopes.trayChanged) {
+        await runCommand(process.execPath, [buildScript, "--js-only"], {
+          cwd: this.projectRoot,
+          timeoutMs: 60000,
+        });
+      } else if (options.skipExe) {
+        await runCommand(process.execPath, [buildScript, "--exe-pending"], {
+          cwd: this.projectRoot,
+          timeoutMs: 60000,
+        });
+        exePendingRestart = true;
+        exePendingPath = path.join(this.projectRoot, "dist", "ChromeAgentBridge.exe.pending");
+      } else {
+        try {
+          await runCommand(process.execPath, [buildScript], {
+            cwd: this.projectRoot,
+            timeoutMs: 60000,
+          });
+        } catch {
+          // 若主 exe 正在运行被锁，回退输出 .pending 镜像供重启自替换
+          await runCommand(process.execPath, [buildScript, "--exe-pending"], {
+            cwd: this.projectRoot,
+            timeoutMs: 60000,
+          });
+          exePendingRestart = true;
+          exePendingPath = path.join(this.projectRoot, "dist", "ChromeAgentBridge.exe.pending");
+        }
+      }
     }
 
-    this.cachedResult = null;
-    this.cachedAt = 0;
+    this.clearCache();
 
     return {
       ok: true,
       updated: changed,
-      trayNeedsManualRebuild,
+      exePendingRestart,
+      exePendingPath,
       previousVersion: before.currentVersion,
       currentVersion: after.currentVersion,
       previousCommit: before.currentCommitShort,
       currentCommit: after.currentCommitShort,
       message: changed
-        ? trayNeedsManualRebuild
-          ? `已更新到 v${after.currentVersion} (${after.currentCommitShort}) 并重建 JS/扩展；托盘端源码有变更，请退出托盘后运行 npm run build 完成 exe 更新。`
+        ? exePendingRestart
+          ? `已更新到 v${after.currentVersion} (${after.currentCommitShort})，新版桌面端镜像已就绪，重启托盘即可自动生效。`
           : `已更新到 v${after.currentVersion} (${after.currentCommitShort}) 并完成重建。`
         : `当前已处于最新提交 (${after.currentCommitShort})，无需重复更新。`,
     };

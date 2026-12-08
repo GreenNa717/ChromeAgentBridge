@@ -375,6 +375,39 @@ export class SnapshotCollector {
   }
 
   /**
+   * 仅收集当前视口内的候选标注元素（绝不清空或改写外部已建立的 `uidRegistry` 索引）
+   * @param {number} [maxBadges=80] 最大徽章数
+   * @returns {Array<{ uid: string, rect: DOMRect }>} 临时标注坐标表
+   */
+  collectViewportAnnotationTargets(maxBadges = 80) {
+    const searchRoots = collectSearchRoots(document, this.overlayHost);
+    const candidates = querySelectorAllDeep(
+      document,
+      STANDARD_INTERACTIVE_SELECTOR,
+      this.overlayHost,
+      [],
+      searchRoots
+    );
+    const items = [];
+    for (const el of candidates) {
+      if (items.length >= maxBadges) break;
+      const vis = this.getVisibleRect(el);
+      if (!vis) continue;
+      const { rect } = vis;
+      if (
+        rect.bottom <= 0 ||
+        rect.right <= 0 ||
+        rect.top >= window.innerHeight ||
+        rect.left >= window.innerWidth
+      ) {
+        continue;
+      }
+      items.push({ uid: `v${items.length + 1}`, rect });
+    }
+    return items;
+  }
+
+  /**
    * 推断元素在无障碍语义视角下的紧凑角色名
    * @param {Element} el DOM 元素
    * @returns {string}

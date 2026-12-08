@@ -552,6 +552,7 @@ export async function handleAction(action, params) {
       const { frameId, localParams } = normalizeFrameParams(params);
       pushActionLog("working", summarizeDomAction("set_input_files", params));
       const res = await handleSetInputFiles(tab.id, frameId, localParams, sendToTabContent, getHudSnapshot);
+      consumeProtectedTabApproval(tab.id);
       recordDomCompletionLog("set_input_files", params, res);
       schedulePersistAndBroadcast();
       return res;
@@ -670,6 +671,9 @@ export async function handleAction(action, params) {
           : null;
 
       recordDomCompletionLog(action, params, result);
+      if (MUTATING_ACTIONS.has(action) && action !== "wait" && action !== "scroll" && action !== "hover") {
+        consumeProtectedTabApproval(tab.id);
+      }
       if (action !== "get_text") {
         schedulePersistAndBroadcast();
       }

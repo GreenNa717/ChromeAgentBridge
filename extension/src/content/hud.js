@@ -15,7 +15,7 @@ import {
 } from "./theme.js";
 
 /** 持久光标在 sessionStorage 中的存储键 */
-const CURSOR_POS_KEY = "__agy_bridge_cursor_pos__";
+const CURSOR_POS_KEY = "__cab_bridge_cursor_pos__";
 
 /**
  * 页面可视化 HUD 控制器类
@@ -42,75 +42,75 @@ export class HudOverlayController {
     this.onVisibilityChange = null;
 
     this.host = document.createElement("div");
-    this.host.id = "agy-chrome-bridge-host";
+    this.host.id = "cab-bridge-host";
     this.host.style.cssText =
       "position:fixed;inset:0;z-index:2147483647;pointer-events:none;margin:0;padding:0;border:0;";
 
     this.pageOffsetStyle = document.createElement("style");
-    this.pageOffsetStyle.id = "agy-chrome-bridge-offset-style";
+    this.pageOffsetStyle.id = "cab-bridge-offset-style";
 
     this.shadow = this.host.attachShadow({ mode: "open" });
     this.shadow.innerHTML = `
       <style>${buildHudStylesheet()}</style>
 
-      <div id="agy-som-layer"></div>
+      <div id="cab-som-layer"></div>
 
-      <div id="agy-highlight">
-        <div id="agy-highlight-badge">BRIDGE</div>
+      <div id="cab-highlight">
+        <div id="cab-highlight-badge">BRIDGE</div>
       </div>
 
-      <div id="agy-cursor">
+      <div id="cab-cursor">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
           <path d="M4 2L20 11.5L12.6 13.7L9.5 21L4 2Z" fill="#2563eb" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>
         </svg>
-        <div id="agy-cursor-tag">待命</div>
+        <div id="cab-cursor-tag">待命</div>
       </div>
 
-      <div id="agy-hud" class="dock-bottom">
-        <div id="agy-hud-main">
-          <div class="agy-title-wrap">
-            <span id="agy-dot" class="agy-dot offline"></span>
-            <span id="agy-title-text">ChromeBridge · 未连接</span>
+      <div id="cab-hud" class="dock-bottom">
+        <div id="cab-hud-main">
+          <div class="cab-title-wrap">
+            <span id="cab-dot" class="cab-dot offline"></span>
+            <span id="cab-title-text">ChromeBridge · 未连接</span>
           </div>
-          <div id="agy-current-msg">等待连接本地 MCP 服务...</div>
+          <div id="cab-current-msg">等待连接本地 MCP 服务...</div>
         </div>
 
-        <div class="agy-actions">
-          <button id="agy-auth-btn" class="agy-btn" style="display:none;" title="在标签页隔离模式下授权/撤销当前页">授权</button>
-          <button id="agy-dock-btn" class="agy-btn" title="切换停靠位置（底部 / 顶部 / 右侧）">底部</button>
-          <button id="agy-logs-btn" class="agy-btn" title="展开/收起操作日志">日志</button>
-          <button id="agy-pause-btn" class="agy-btn pause" title="暂停/恢复 AI 操控">暂停</button>
-          <button id="agy-hide-btn" class="agy-btn" title="隐藏状态栏（可在扩展图标重新打开）">隐藏</button>
+        <div class="cab-actions">
+          <button id="cab-auth-btn" class="cab-btn" style="display:none;" title="在标签页隔离模式下授权/撤销当前页">授权</button>
+          <button id="cab-dock-btn" class="cab-btn" title="切换停靠位置（底部 / 顶部 / 右侧）">底部</button>
+          <button id="cab-logs-btn" class="cab-btn" title="展开/收起操作日志">日志</button>
+          <button id="cab-pause-btn" class="cab-btn pause" title="暂停/恢复 AI 操控">暂停</button>
+          <button id="cab-hide-btn" class="cab-btn" title="隐藏状态栏（可在扩展图标重新打开）">隐藏</button>
         </div>
 
-        <div id="agy-log-panel">
-          <div class="agy-log-header">
+        <div id="cab-log-panel">
+          <div class="cab-log-header">
             <span>操作时间线</span>
-            <button id="agy-clear-btn" class="agy-btn" style="padding:2px 8px;font-size:10px;">清空</button>
+            <button id="cab-clear-btn" class="cab-btn" style="padding:2px 8px;font-size:10px;">清空</button>
           </div>
-          <div id="agy-log-list"></div>
+          <div id="cab-log-list"></div>
         </div>
       </div>
     `;
 
-    this.somLayerEl = this.shadow.getElementById("agy-som-layer");
-    this.highlightEl = this.shadow.getElementById("agy-highlight");
-    this.highlightBadgeEl = this.shadow.getElementById("agy-highlight-badge");
-    this.cursorEl = this.shadow.getElementById("agy-cursor");
-    this.cursorTagEl = this.shadow.getElementById("agy-cursor-tag");
-    this.cursorPathEl = this.shadow.querySelector("#agy-cursor path");
-    this.hudEl = this.shadow.getElementById("agy-hud");
-    this.dotEl = this.shadow.getElementById("agy-dot");
-    this.titleTextEl = this.shadow.getElementById("agy-title-text");
-    this.currentMsgEl = this.shadow.getElementById("agy-current-msg");
-    this.authBtnEl = this.shadow.getElementById("agy-auth-btn");
-    this.dockBtnEl = this.shadow.getElementById("agy-dock-btn");
-    this.logsBtnEl = this.shadow.getElementById("agy-logs-btn");
-    this.pauseBtnEl = this.shadow.getElementById("agy-pause-btn");
-    this.hideBtnEl = this.shadow.getElementById("agy-hide-btn");
-    this.logPanelEl = this.shadow.getElementById("agy-log-panel");
-    this.logListEl = this.shadow.getElementById("agy-log-list");
-    this.clearBtnEl = this.shadow.getElementById("agy-clear-btn");
+    this.somLayerEl = this.shadow.getElementById("cab-som-layer");
+    this.highlightEl = this.shadow.getElementById("cab-highlight");
+    this.highlightBadgeEl = this.shadow.getElementById("cab-highlight-badge");
+    this.cursorEl = this.shadow.getElementById("cab-cursor");
+    this.cursorTagEl = this.shadow.getElementById("cab-cursor-tag");
+    this.cursorPathEl = this.shadow.querySelector("#cab-cursor path");
+    this.hudEl = this.shadow.getElementById("cab-hud");
+    this.dotEl = this.shadow.getElementById("cab-dot");
+    this.titleTextEl = this.shadow.getElementById("cab-title-text");
+    this.currentMsgEl = this.shadow.getElementById("cab-current-msg");
+    this.authBtnEl = this.shadow.getElementById("cab-auth-btn");
+    this.dockBtnEl = this.shadow.getElementById("cab-dock-btn");
+    this.logsBtnEl = this.shadow.getElementById("cab-logs-btn");
+    this.pauseBtnEl = this.shadow.getElementById("cab-pause-btn");
+    this.hideBtnEl = this.shadow.getElementById("cab-hide-btn");
+    this.logPanelEl = this.shadow.getElementById("cab-log-panel");
+    this.logListEl = this.shadow.getElementById("cab-log-list");
+    this.clearBtnEl = this.shadow.getElementById("cab-clear-btn");
 
     this.mountHost();
     this.restoreCursorPosition();
@@ -286,14 +286,14 @@ export class HudOverlayController {
     const safeAccent = typeof accent === "string" && /^#[0-9a-fA-F]{6}$/.test(accent)
       ? accent
       : "#2563eb";
-    this.host.style.setProperty("--agy-bg", preset.bg);
-    this.host.style.setProperty("--agy-surface", preset.surface);
-    this.host.style.setProperty("--agy-border", preset.border);
-    this.host.style.setProperty("--agy-text", preset.text);
-    this.host.style.setProperty("--agy-muted", preset.muted);
-    this.host.style.setProperty("--agy-btn-bg", preset.btnBg);
-    this.host.style.setProperty("--agy-btn-hover", preset.btnHover);
-    this.host.style.setProperty("--agy-accent", safeAccent);
+    this.host.style.setProperty("--cab-bg", preset.bg);
+    this.host.style.setProperty("--cab-surface", preset.surface);
+    this.host.style.setProperty("--cab-border", preset.border);
+    this.host.style.setProperty("--cab-text", preset.text);
+    this.host.style.setProperty("--cab-muted", preset.muted);
+    this.host.style.setProperty("--cab-btn-bg", preset.btnBg);
+    this.host.style.setProperty("--cab-btn-hover", preset.btnHover);
+    this.host.style.setProperty("--cab-accent", safeAccent);
     if (this.cursorPathEl) {
       this.cursorPathEl.setAttribute("fill", safeAccent);
     }
@@ -361,7 +361,7 @@ export class HudOverlayController {
         this.authBtnEl.style.display = "inline-block";
         const isAuth = state.currentTabAuthorized !== false;
         this.authBtnEl.textContent = isAuth ? "已授权" : "授权此页";
-        this.authBtnEl.className = isAuth ? "agy-btn resume" : "agy-btn pause";
+        this.authBtnEl.className = isAuth ? "cab-btn resume" : "cab-btn pause";
       } else {
         this.authBtnEl.style.display = "none";
       }
@@ -389,7 +389,7 @@ export class HudOverlayController {
       statusLabel = "已连接";
     }
 
-    this.dotEl.className = `agy-dot ${dotClass}`;
+    this.dotEl.className = `cab-dot ${dotClass}`;
     this.titleTextEl.textContent = `ChromeBridge · ${statusLabel}`;
 
     const showCursor = Boolean(state.connected) && visible;
@@ -405,10 +405,10 @@ export class HudOverlayController {
 
     if (state.paused) {
       this.pauseBtnEl.textContent = "继续";
-      this.pauseBtnEl.className = "agy-btn resume";
+      this.pauseBtnEl.className = "cab-btn resume";
     } else {
       this.pauseBtnEl.textContent = "暂停";
-      this.pauseBtnEl.className = "agy-btn pause";
+      this.pauseBtnEl.className = "cab-btn pause";
     }
 
     this.currentMsgEl.textContent = state.hudMessage || "待命中";
@@ -435,7 +435,7 @@ export class HudOverlayController {
     this.logListEl.innerHTML = "";
     if (logs.length === 0) {
       const empty = document.createElement("div");
-      empty.className = "agy-log-item";
+      empty.className = "cab-log-item";
       empty.textContent = "暂无操作记录";
       this.logListEl.appendChild(empty);
       return;
@@ -443,12 +443,12 @@ export class HudOverlayController {
     const frag = document.createDocumentFragment();
     for (const item of logs) {
       const row = document.createElement("div");
-      row.className = "agy-log-item";
+      row.className = "cab-log-item";
       const tsSpan = document.createElement("span");
-      tsSpan.className = "agy-log-ts";
+      tsSpan.className = "cab-log-ts";
       tsSpan.textContent = item.ts || "";
       const textSpan = document.createElement("span");
-      textSpan.className = "agy-log-text";
+      textSpan.className = "cab-log-text";
       textSpan.textContent = item.text || "";
       row.appendChild(tsSpan);
       row.appendChild(textSpan);
@@ -520,14 +520,14 @@ export class HudOverlayController {
     const frag = document.createDocumentFragment();
     for (const item of items) {
       const box = document.createElement("div");
-      box.className = "agy-som-box";
+      box.className = "cab-som-box";
       box.style.left = `${Math.max(0, Math.round(item.rect.left))}px`;
       box.style.top = `${Math.max(0, Math.round(item.rect.top))}px`;
       box.style.width = `${Math.max(10, Math.round(item.rect.width))}px`;
       box.style.height = `${Math.max(10, Math.round(item.rect.height))}px`;
 
       const tag = document.createElement("span");
-      tag.className = "agy-som-tag";
+      tag.className = "cab-som-tag";
       tag.textContent = item.uid;
       if (item.rect.top < 18) {
         tag.style.top = "0px";

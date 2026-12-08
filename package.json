@@ -5,6 +5,7 @@
   "description": "ChromeAgentBridge：轻量级桌面 Chrome 直连桥接（MCP 后端 + 扩展前端 + Windows 托盘启动器）",
   "type": "module",
   "scripts": {
+    "test": "node --test tests/*.test.mjs",
     "build": "node scripts/build.mjs",
     "build:js": "node scripts/build.mjs --js-only",
     "build:exe": "node scripts/build.mjs --exe-only",
