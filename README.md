@@ -8,6 +8,7 @@
 - **跨 iframe 与 Shadow DOM 穿透**：自动并发采集顶层与多层嵌套 iframe（`f<frameId>_e1`）及开放 Shadow DOM（支持 `host >>> inner` 语法）内的交互元素与滚动容器。
 - **页面内简洁可视化与多重安全护栏**：提供虚拟光标、实线定位框、可自定义主题与强调色的停靠状态栏（HUD），支持受保护域名、高风险操作自动暂停确认、**标签页白名单隔离与 `ChromeBridge` 分组标识**，以及一键人工接管。
 - **Windows 搜索与托盘守护**：构建生成的 `dist/ChromeAgentBridge.exe` 自动注册到 Windows 开始菜单（可在 Windows 搜索直接搜到 `ChromeAgentBridge`），支持后台守护、异步状态刷新、开机静默自启、关闭隐藏到托盘及完全退出。
+- **GitHub 自动更新检测与确认提示**：Windows 托盘启动与扩展弹窗打开时自动对比本地版本/提交与 GitHub 最新分支状态；发现新版本时展示提示并询问用户是否立即更新，确认后自动执行 `git pull --ff-only` 与全量重构建（无未提交修改保护）。
 
 ## 目录结构
 
@@ -19,7 +20,8 @@ ChromeAgentBridge/
 │     ├─ index.js           # MCP Stdio / --daemon 纯守护引导
 │     ├─ config/constants.js
 │     ├─ bridge/ws-hub.js   # Hub/Peer 状态机、Origin 校验与本地 HTTP 接口
-│     └─ tools/             # 模块化 MCP 工具集（共 33 个工具）
+│     ├─ bridge/updater.js  # GitHub 版本/提交比对、缓存与一键拉取重建
+│     └─ tools/             # 模块化 MCP 工具集（共 34 个工具）
 │        ├─ registry.js
 │        ├─ status-tools.js # 多浏览器路由、状态、调试器、HUD、弹窗与扩展重载
 │        ├─ tab-tools.js    # 标签页生命周期与历史导航
@@ -38,7 +40,7 @@ ChromeAgentBridge/
 └─ scripts/build.mjs        # 一键并行编译 JS、打包 .exe、注册快捷方式并触发扩展重载
 ```
 
-## MCP 工具列表（共 33 个）
+## MCP 工具列表（共 34 个）
 
 > 所有操控与查询工具均支持可选 `browser` 参数（如 `"chrome"`、`"edge"`、`"firefox"` 或精确 `browserId`），未传时默认路由到当前默认浏览器。
 
@@ -48,6 +50,7 @@ ChromeAgentBridge/
 | `chrome_list_browsers` | 列出当前所有在线的桌面浏览器实例、能力矩阵（`debugger`/`tabGroups`）与默认选择 |
 | `chrome_select_browser` | 切换默认控制的目标浏览器（如 `edge`、`chrome`、`firefox`） |
 | `chrome_status` | 查询扩展连接状态、暂停状态、HUD 配置与调试器挂载情况 |
+| `chrome_check_update` | 比对本地仓库版本与 GitHub 最新提交，返回是否存在可用更新 |
 | `chrome_set_status` | 更新页内 HUD 状态与提示文案，可选高亮目标元素 |
 | `chrome_dialog` | 查询或处理原生 JS 弹窗（`alert` / `confirm` / `prompt` / `beforeunload`） |
 | `chrome_detach_debugger` | 手动分离指定标签页的 `chrome.debugger`（消除调试横幅） |

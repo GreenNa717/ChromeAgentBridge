@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import { BRIDGE_CONFIG } from "../config/constants.js";
+import { UpdateManager } from "./updater.js";
 
 /**
  * 桥接中继管理器类
@@ -58,6 +59,8 @@ export class BridgeHubManager {
     this.pendingRequests = new Map();
     /** WebSocket 死链检测心跳定时器 */
     this.wsWatchdogTimer = null;
+    /** GitHub 自动更新检测器 */
+    this.updater = new UpdateManager();
     /** 是否处于主动停止阶段（防止 stop() 后触发 Peer 重连） */
     this.stopping = false;
   }
@@ -528,6 +531,36 @@ export class BridgeHubManager {
       } catch (err) {
         this.sendJson(res, 500, {
           ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    if (req.method === "GET" && reqUrl.pathname === "/update-check") {
+      try {
+        const forceParam = reqUrl.searchParams.get("force");
+        const force = forceParam === "1" || forceParam === "true";
+        const result = await this.updater.checkForUpdates({ force });
+        this.sendJson(res, 200, result);
+      } catch (err) {
+        this.sendJson(res, 500, {
+          ok: false,
+          hasUpdate: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    if (req.method === "POST" && reqUrl.pathname === "/update-apply") {
+      try {
+        const result = await this.updater.applyUpdate();
+        this.sendJson(res, result.ok ? 200 : 409, result);
+      } catch (err) {
+        this.sendJson(res, 500, {
+          ok: false,
+          updated: false,
           error: err instanceof Error ? err.message : String(err),
         });
       }

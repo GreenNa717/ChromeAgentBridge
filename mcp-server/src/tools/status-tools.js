@@ -1,7 +1,8 @@
 /**
  * 状态与调试器类 MCP 工具模块
  * 包含：chrome_list_browsers、chrome_select_browser、chrome_status、
- *      chrome_detach_debugger、chrome_set_status、chrome_dialog、chrome_reload_extension。
+ *      chrome_check_update、chrome_detach_debugger、chrome_set_status、
+ *      chrome_dialog、chrome_reload_extension。
  */
 
 import { z } from "zod";
@@ -36,6 +37,15 @@ export function registerStatusTools(server, hub) {
       browser: browserSchemaField,
     },
     ({ browser }) => withToolErrorHandling(() => hub.getFullStatus(browser))
+  );
+
+  server.tool(
+    "chrome_check_update",
+    "Check whether a newer version or commit of ChromeAgentBridge is available on GitHub compared to the local repository.",
+    {
+      force: z.boolean().optional().describe("Bypass the 10-minute cache and query GitHub directly"),
+    },
+    ({ force }) => withToolErrorHandling(() => hub.updater.checkForUpdates({ force: Boolean(force) }))
   );
 
   server.tool(

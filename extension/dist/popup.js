@@ -20,11 +20,16 @@
       this.saveProtectionBtn = document.getElementById("saveProtectionBtn");
       this.isolationToggleBtn = document.getElementById("isolationToggleBtn");
       this.authTabBtn = document.getElementById("authTabBtn");
+      this.updateStatusTextEl = document.getElementById("updateStatusText");
+      this.checkUpdateBtn = document.getElementById("checkUpdateBtn");
+      this.applyUpdateBtn = document.getElementById("applyUpdateBtn");
+      this.dismissUpdateBtn = document.getElementById("dismissUpdateBtn");
       this.dockButtons = Array.from(document.querySelectorAll("[data-dock]"));
       this.themeButtons = Array.from(document.querySelectorAll("[data-theme-choice]"));
       this.accentSwatches = Array.from(document.querySelectorAll("[data-accent]"));
       this.guardEnabled = true;
       this.allowedTabsOnly = false;
+      this.latestUpdateInfo = null;
       this.storageSyncTimer = null;
       this.bindEvents();
     }
@@ -213,6 +218,24 @@
       this.clearLogsBtn.addEventListener("click", () => {
         chrome.runtime.sendMessage({ type: "hud_clear_logs" }, (s) => this.render(s));
       });
+      if (this.checkUpdateBtn) {
+        this.checkUpdateBtn.addEventListener("click", () => {
+          this.checkForUpdates(true);
+        });
+      }
+      if (this.applyUpdateBtn) {
+        this.applyUpdateBtn.addEventListener("click", () => {
+          this.applyUpdate();
+        });
+      }
+      if (this.dismissUpdateBtn) {
+        this.dismissUpdateBtn.addEventListener("click", () => {
+          this.applyUpdateBtn.hidden = true;
+          this.dismissUpdateBtn.hidden = true;
+          const ver = chrome.runtime.getManifest?.().version || "1.3.0";
+          this.updateStatusTextEl.textContent = `\u5DF2\u8DF3\u8FC7\u672C\u6B21\u66F4\u65B0\u63D0\u793A\uFF08\u5F53\u524D v${ver}\uFF09`;
+        });
+      }
       let debounceTimer = null;
       chrome.storage.onChanged.addListener((_changes, area) => {
         if (area !== "local") return;
@@ -224,13 +247,167 @@
       });
     }
     /**
-     * 初始化弹窗：加载本地保存的 WS 地址并拉取初始状态
+     * 由当前 WebSocket 地址推导本地桥接 HTTP 基地址
+     * @returns {string} HTTP 基地址
+     */
+    getBridgeHttpBase() {
+      const raw = String(this.wsUrlInput?.value || "ws://127.0.0.1:18923").trim();
+      try {
+        const parsed = new URL(raw);
+        const protocol = parsed.protocol === "wss:" ? "https:" : "http:";
+        return `${protocol}//${parsed.host}`;
+      } catch {
+        return "http://127.0.0.1:18923";
+      }
+    }
+    /**
+     * 比较三段式语义版本号大小
+     * @param {string} a 版本 A
+     * @param {string} b 版本 B
+     * @returns {number} a > b 返回 1，a < b 返回 -1，否则返回 0
+     */
+    compareSemver(a, b) {
+      const pa = String(a || "0.0.0").replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+      const pb = String(b || "0.0.0").replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+      const len = Math.max(pa.length, pb.length, 3);
+      for (let i = 0; i < len; i += 1) {
+        const va = pa[i] || 0;
+        const vb = pb[i] || 0;
+        if (va > vb) return 1;
+        if (va < vb) return -1;
+      }
+      return 0;
+    }
+    /**
+     * 自动检测 GitHub 更新（优先复用本地 Hub `/update-check` 缓存接口，离线时回退直连 GitHub）
+     * @param {boolean} [force] 是否强制跳过缓存立即刷新
+     * @returns {Promise<void>}
+     */
+    async checkForUpdates(force = false) {
+      if (!this.updateStatusTextEl) return;
+      const localVer = chrome.runtime.getManifest?.().version || "1.3.0";
+      if (force) {
+        this.updateStatusTextEl.textContent = `\u5F53\u524D v${localVer} \xB7 \u6B63\u5728\u68C0\u67E5\u66F4\u65B0...`;
+      }
+      if (this.checkUpdateBtn) this.checkUpdateBtn.disabled = true;
+      let info = null;
+      try {
+        const resp = await fetch(
+          `${this.getBridgeHttpBase()}/update-check${force ? "?force=1" : ""}`,
+          { cache: "no-store" }
+        );
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && typeof data === "object") {
+            info = { ...data, viaLocalHub: true };
+          }
+        }
+      } catch {
+      }
+      if (!info) {
+        try {
+          const pkgResp = await fetch(
+            "https://raw.githubusercontent.com/GreenNa717/ChromeAgentBridge/main/package.json",
+            { cache: "no-store" }
+          );
+          if (!pkgResp.ok) throw new Error(`HTTP ${pkgResp.status}`);
+          const remotePkg = await pkgResp.json();
+          const latestVer = String(remotePkg?.version || localVer).trim();
+          const hasUpdate = this.compareSemver(latestVer, localVer) > 0;
+          info = {
+            ok: true,
+            viaLocalHub: false,
+            canAutoUpdate: false,
+            hasUpdate,
+            currentVersion: localVer,
+            latestVersion: latestVer,
+            repoUrl: "https://github.com/GreenNa717/ChromeAgentBridge",
+            reason: hasUpdate ? `\u53D1\u73B0\u65B0\u7248\u672C v${latestVer}\uFF08\u5F53\u524D v${localVer}\uFF09` : `\u5DF2\u662F\u6700\u65B0\u7248\u672C (v${localVer})`
+          };
+        } catch (err) {
+          info = {
+            ok: false,
+            hasUpdate: false,
+            currentVersion: localVer,
+            reason: `\u5F53\u524D v${localVer} \xB7 \u66F4\u65B0\u68C0\u6D4B\u5931\u8D25: ${err instanceof Error ? err.message : String(err)}`
+          };
+        }
+      }
+      this.latestUpdateInfo = info;
+      if (this.checkUpdateBtn) this.checkUpdateBtn.disabled = false;
+      this.renderUpdateStatus(info);
+    }
+    /**
+     * 渲染更新检测结果并控制「立即更新 / 暂不更新」询问按钮显隐
+     * @param {Record<string, any>} info 更新检测结果对象
+     */
+    renderUpdateStatus(info) {
+      if (!this.updateStatusTextEl || !info) return;
+      if (info.hasUpdate) {
+        const label = info.latestCommit ? `v${info.latestVersion || info.currentVersion} (${info.latestCommit})` : `v${info.latestVersion || info.currentVersion}`;
+        this.updateStatusTextEl.textContent = `\u53D1\u73B0\u53EF\u7528\u66F4\u65B0 ${label}\uFF0C\u662F\u5426\u7ACB\u5373\u66F4\u65B0\uFF1F`;
+        if (this.applyUpdateBtn) {
+          this.applyUpdateBtn.hidden = false;
+          this.applyUpdateBtn.textContent = info.viaLocalHub && info.canAutoUpdate ? "\u7ACB\u5373\u66F4\u65B0" : "\u524D\u5F80 GitHub";
+        }
+        if (this.dismissUpdateBtn) this.dismissUpdateBtn.hidden = false;
+      } else {
+        this.updateStatusTextEl.textContent = info.reason || `\u5DF2\u662F\u6700\u65B0\u7248\u672C (v${info.currentVersion || "1.3.0"})`;
+        if (this.applyUpdateBtn) this.applyUpdateBtn.hidden = true;
+        if (this.dismissUpdateBtn) this.dismissUpdateBtn.hidden = true;
+      }
+    }
+    /**
+     * 响应用户确认执行一键拉取构建更新，或打开 GitHub 发布页
+     * @returns {Promise<void>}
+     */
+    async applyUpdate() {
+      const info = this.latestUpdateInfo;
+      if (!info) return;
+      if (!info.viaLocalHub || !info.canAutoUpdate) {
+        const url = info.repoUrl || "https://github.com/GreenNa717/ChromeAgentBridge";
+        if (chrome.tabs?.create) {
+          chrome.tabs.create({ url });
+        } else {
+          window.open(url, "_blank");
+        }
+        return;
+      }
+      if (this.checkUpdateBtn) this.checkUpdateBtn.disabled = true;
+      if (this.applyUpdateBtn) this.applyUpdateBtn.disabled = true;
+      if (this.dismissUpdateBtn) this.dismissUpdateBtn.disabled = true;
+      this.updateStatusTextEl.textContent = "\u6B63\u5728\u4ECE GitHub \u62C9\u53D6\u66F4\u65B0\u5E76\u91CD\u65B0\u6784\u5EFA\uFF0C\u8BF7\u7A0D\u5019...";
+      try {
+        const resp = await fetch(`${this.getBridgeHttpBase()}/update-apply`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+        const result = await resp.json();
+        if (result.ok) {
+          this.updateStatusTextEl.textContent = result.message || "\u66F4\u65B0\u5DF2\u5B8C\u6210\uFF01";
+          if (this.applyUpdateBtn) this.applyUpdateBtn.hidden = true;
+          if (this.dismissUpdateBtn) this.dismissUpdateBtn.hidden = true;
+        } else {
+          this.updateStatusTextEl.textContent = result.error || "\u66F4\u65B0\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u5DE5\u4F5C\u533A\u72B6\u6001";
+        }
+      } catch (err) {
+        this.updateStatusTextEl.textContent = `\u66F4\u65B0\u8BF7\u6C42\u5F02\u5E38: ${err instanceof Error ? err.message : String(err)}`;
+      } finally {
+        if (this.checkUpdateBtn) this.checkUpdateBtn.disabled = false;
+        if (this.applyUpdateBtn) this.applyUpdateBtn.disabled = false;
+        if (this.dismissUpdateBtn) this.dismissUpdateBtn.disabled = false;
+      }
+    }
+    /**
+     * 初始化弹窗：加载本地保存的 WS 地址并拉取初始状态与更新检测
      * @returns {Promise<void>}
      */
     async init() {
       const stored = await chrome.storage.local.get(["wsUrl"]);
       if (stored.wsUrl) this.wsUrlInput.value = stored.wsUrl;
       chrome.runtime.sendMessage({ type: "hud_get_state" }, (s) => this.render(s));
+      this.checkForUpdates(false);
     }
   };
   new PopupController().init();

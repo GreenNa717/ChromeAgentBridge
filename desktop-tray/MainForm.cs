@@ -27,6 +27,10 @@ namespace ChromeAgentBridgeTray
         private TextBox _portInput;
         private Button _applyPortBtn;
         private Button _themeToggleBtn;
+        private Panel _updateCard;
+        private Label _updateStatusLabel;
+        private Button _checkUpdateBtn;
+        private Button _applyUpdateBtn;
         private Panel _actionCard;
         private Button _toggleDaemonBtn;
         private Button _restartDaemonBtn;
@@ -38,6 +42,8 @@ namespace ChromeAgentBridgeTray
         private Button _exitAppBtn;
         private Label _hintLabel;
         private int _refreshingFlag;
+        private int _updateBusyFlag;
+        private UpdateCheckResult _latestUpdate;
 
         /// <summary>
         /// 初始化桌面端控制窗口
@@ -69,7 +75,7 @@ namespace ChromeAgentBridgeTray
         private void InitializeLayout()
         {
             Text = "ChromeAgentBridge";
-            ClientSize = new Size(430, 540);
+            ClientSize = new Size(430, 650);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -145,9 +151,33 @@ namespace ChromeAgentBridgeTray
             _configCard.Controls.Add(_themeToggleBtn);
             Controls.Add(_configCard);
 
-            // 3. 操作按钮区卡片（4 行 × 2 列，留白充足）
-            _actionCard = CreateCard(pad, 268, cardWidth, 216);
             int halfW = (cardWidth - 48) / 2;
+
+            // 3. 自动更新检测与确认卡片
+            _updateCard = CreateCard(pad, 268, cardWidth, 96);
+            _updateStatusLabel = new Label
+            {
+                Text = string.Format("当前版本 v{0} · 正在检测更新...", _manager.ReadLocalPackageVersion()),
+                Font = ThemePalette.LabelFont,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Location = new Point(14, 12),
+                Size = new Size(cardWidth - 28, 32),
+                AutoEllipsis = true,
+            };
+            _checkUpdateBtn = CreateFlatButton("检查更新", 18, 50, halfW, 32);
+            _checkUpdateBtn.Click += (s, e) => CheckUpdatesAsync(true, true);
+
+            _applyUpdateBtn = CreateFlatButton("暂无更新", 18 + halfW + 12, 50, halfW, 32);
+            _applyUpdateBtn.Enabled = false;
+            _applyUpdateBtn.Click += (s, e) => PromptAndApplyUpdate();
+
+            _updateCard.Controls.Add(_updateStatusLabel);
+            _updateCard.Controls.Add(_checkUpdateBtn);
+            _updateCard.Controls.Add(_applyUpdateBtn);
+            Controls.Add(_updateCard);
+
+            // 4. 操作按钮区卡片（4 行 × 2 列，留白充足）
+            _actionCard = CreateCard(pad, 378, cardWidth, 216);
 
             _toggleDaemonBtn = CreateFlatButton("启动守护", 18, 18, halfW, 36);
             _toggleDaemonBtn.Click += (s, e) => ToggleDaemon();
@@ -222,13 +252,13 @@ namespace ChromeAgentBridgeTray
             _actionCard.Controls.Add(_exitAppBtn);
             Controls.Add(_actionCard);
 
-            // 4. 底部说明文字
+            // 5. 底部说明文字
             _hintLabel = new Label
             {
                 Text = "关闭窗口默认隐藏到系统托盘；可在 Windows 搜索输入 ChromeAgentBridge 唤出",
                 Font = ThemePalette.LabelFont,
                 TextAlign = ContentAlignment.MiddleCenter,
-                Location = new Point(pad, 496),
+                Location = new Point(pad, 606),
                 Size = new Size(cardWidth, 30),
             };
             Controls.Add(_hintLabel);
@@ -303,7 +333,7 @@ namespace ChromeAgentBridgeTray
                         var lbl = child as Label;
                         if (lbl != null)
                         {
-                            bool isMuted = lbl == _portTitleLabel || lbl == _activeTabLabel;
+                            bool isMuted = lbl == _portTitleLabel || lbl == _activeTabLabel || lbl == _updateStatusLabel;
                             lbl.ForeColor = isMuted ? _palette.Muted : _palette.Text;
                         }
                     }
@@ -315,6 +345,236 @@ namespace ChromeAgentBridgeTray
             _applyPortBtn.FlatAppearance.BorderColor = _palette.Accent;
             _hintLabel.ForeColor = _palette.Muted;
             _themeToggleBtn.Text = _config.Theme == "light" ? "切到深色" : "切到浅色";
+            RefreshUpdateControlsStyle();
+        }
+
+        /// <summary>
+        /// 同步更新卡片状态文案与操作按钮样式
+        /// </summary>
+        private void RefreshUpdateControlsStyle()
+        {
+            if (_applyUpdateBtn == null || _updateStatusLabel == null) return;
+            bool hasUpdate = _latestUpdate != null && _latestUpdate.Ok && _latestUpdate.HasUpdate;
+            if (hasUpdate)
+            {
+                _updateStatusLabel.ForeColor = _palette.WarnColor;
+                _applyUpdateBtn.Enabled = true;
+                _applyUpdateBtn.Text = _latestUpdate.CanAutoUpdate ? "立即更新" : "查看更新";
+                _applyUpdateBtn.BackColor = _palette.Accent;
+                _applyUpdateBtn.ForeColor = Color.White;
+                _applyUpdateBtn.FlatAppearance.BorderColor = _palette.Accent;
+            }
+            else
+            {
+                _updateStatusLabel.ForeColor = (_latestUpdate != null && _latestUpdate.Ok) ? _palette.OkColor : _palette.Muted;
+                _applyUpdateBtn.Enabled = false;
+                _applyUpdateBtn.Text = "暂无更新";
+                _applyUpdateBtn.BackColor = _palette.Background;
+                _applyUpdateBtn.ForeColor = _palette.Muted;
+                _applyUpdateBtn.FlatAppearance.BorderColor = _palette.Border;
+            }
+        }
+
+        /// <summary>
+        /// 接收托盘启动自动检测返回的更新结果并刷新界面
+        /// </summary>
+        /// <param name="result">更新检测结果</param>
+        /// <param name="promptIfUpdate">发现更新时是否弹窗询问用户是否更新</param>
+        public void ApplyUpdateCheckFromHost(UpdateCheckResult result, bool promptIfUpdate)
+        {
+            if (IsDisposed || result == null) return;
+            _latestUpdate = result;
+            _updateStatusLabel.Text = result.HasUpdate
+                ? string.Format("发现可用更新：{0} · 点击立即更新", result.LatestCommit ?? result.LatestVersion)
+                : (result.Reason ?? "检测完成");
+            RefreshUpdateControlsStyle();
+            if (promptIfUpdate && result.HasUpdate)
+            {
+                PromptAndApplyUpdate();
+            }
+        }
+
+        /// <summary>
+        /// 外部或菜单入口触发一次强制联网检查并在发现更新时弹窗询问
+        /// </summary>
+        public void TriggerManualUpdateCheck()
+        {
+            CheckUpdatesAsync(true, true);
+        }
+
+        /// <summary>
+        /// 在后台异步执行更新检测
+        /// </summary>
+        /// <param name="force">是否绕过 10 分钟缓存</param>
+        /// <param name="interactive">是否为手动触发（需反馈最新弹窗结果）</param>
+        private void CheckUpdatesAsync(bool force, bool interactive)
+        {
+            if (IsDisposed) return;
+            if (System.Threading.Interlocked.CompareExchange(ref _updateBusyFlag, 1, 0) != 0) return;
+
+            _updateStatusLabel.Text = "正在连接 GitHub 检查更新...";
+            _checkUpdateBtn.Enabled = false;
+            int port = _config.Port;
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                UpdateCheckResult res = null;
+                try
+                {
+                    res = _manager.CheckForUpdates(port, force);
+                }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref _updateBusyFlag, 0);
+                }
+
+                if (IsDisposed || res == null) return;
+                try
+                {
+                    if (IsHandleCreated)
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (IsDisposed) return;
+                            _checkUpdateBtn.Enabled = true;
+                            ApplyUpdateCheckFromHost(res, interactive);
+                            if (interactive && !res.HasUpdate)
+                            {
+                                MessageBox.Show(
+                                    this,
+                                    res.Reason ?? "当前已是最新版本。",
+                                    res.Ok ? "版本检查" : "检查更新失败",
+                                    MessageBoxButtons.OK,
+                                    res.Ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning
+                                );
+                            }
+                        }));
+                    }
+                }
+                catch
+                {
+                    // 忽略窗口关闭瞬间的回调异常
+                }
+            });
+        }
+
+        /// <summary>
+        /// 弹出明确确认对话框询问用户是否执行更新，确认后执行拉取构建或打开 GitHub 页面
+        /// </summary>
+        public void PromptAndApplyUpdate()
+        {
+            if (_latestUpdate == null || !_latestUpdate.HasUpdate) return;
+            if (!_latestUpdate.CanAutoUpdate)
+            {
+                DialogResult openConfirm = MessageBox.Show(
+                    this,
+                    string.Format("{0}\n\n当前环境无法自动原地覆盖（可能存在未提交改动或非 Git 仓库）。是否打开 GitHub 仓库页面查看？", _latestUpdate.Reason),
+                    "发现可用更新",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (openConfirm == DialogResult.Yes)
+                {
+                    string url = string.IsNullOrEmpty(_latestUpdate.RepoUrl)
+                        ? "https://github.com/GreenNa717/ChromeAgentBridge"
+                        : _latestUpdate.RepoUrl;
+                    System.Diagnostics.Process.Start(url);
+                }
+                return;
+            }
+
+            string commitDetail = string.IsNullOrEmpty(_latestUpdate.LatestMessage)
+                ? string.Empty
+                : string.Format("\n最新提交：{0}", _latestUpdate.LatestMessage);
+            DialogResult confirm = MessageBox.Show(
+                this,
+                string.Format("检测到 ChromeAgentBridge 有可用更新：\n{0}{1}\n\n是否立即从 GitHub 拉取并重新构建？", _latestUpdate.Reason, commitDetail),
+                "发现新版本 · 是否更新",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question
+            );
+            if (confirm != DialogResult.Yes) return;
+
+            ApplyUpdateAsync();
+        }
+
+        /// <summary>
+        /// 在后台线程池执行自动拉取与重新构建流水线
+        /// </summary>
+        private void ApplyUpdateAsync()
+        {
+            if (System.Threading.Interlocked.CompareExchange(ref _updateBusyFlag, 1, 0) != 0) return;
+
+            _updateStatusLabel.Text = "正在拉取更新并重新构建，请稍候...";
+            _checkUpdateBtn.Enabled = false;
+            _applyUpdateBtn.Enabled = false;
+            int port = _config.Port;
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                UpdateApplyResult applyRes = null;
+                try
+                {
+                    applyRes = _manager.ApplyUpdate(port);
+                }
+                catch (Exception ex)
+                {
+                    applyRes = new UpdateApplyResult { Ok = false, Updated = false, Error = ex.Message };
+                }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref _updateBusyFlag, 0);
+                }
+
+                if (IsDisposed || applyRes == null) return;
+                try
+                {
+                    if (IsHandleCreated)
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (IsDisposed) return;
+                            _checkUpdateBtn.Enabled = true;
+                            if (applyRes.Ok)
+                            {
+                                _latestUpdate = new UpdateCheckResult
+                                {
+                                    Ok = true,
+                                    HasUpdate = false,
+                                    CurrentVersion = _manager.ReadLocalPackageVersion(),
+                                    Reason = applyRes.Message ?? "更新完成",
+                                };
+                                _updateStatusLabel.Text = _latestUpdate.Reason;
+                                RefreshUpdateControlsStyle();
+                                RefreshStatus();
+                                MessageBox.Show(
+                                    this,
+                                    (applyRes.Message ?? "更新完成！") + "\n若桌面端本身或浏览器扩展有改动，建议点击「重启服务」并重载扩展。",
+                                    "更新成功",
+                                    MessageBoxButtons.OK,
+                                    MessageBoxIcon.Information
+                                );
+                            }
+                            else
+                            {
+                                _updateStatusLabel.Text = applyRes.Error ?? "更新失败";
+                                RefreshUpdateControlsStyle();
+                                MessageBox.Show(
+                                    this,
+                                    applyRes.Error ?? "自动更新失败，请检查工作区状态。",
+                                    "更新失败",
+                                    MessageBoxButtons.OK,
+                                    MessageBoxIcon.Warning
+                                );
+                            }
+                        }));
+                    }
+                }
+                catch
+                {
+                    // 忽略窗口关闭期间回调异常
+                }
+            });
         }
 
         /// <summary>

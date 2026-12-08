@@ -156,6 +156,14 @@ function buildTrayExe() {
   const outDir = path.join(ROOT_DIR, "dist");
   fs.mkdirSync(outDir, { recursive: true });
   const outExe = path.join(outDir, "ChromeAgentBridge.exe");
+  const oldExe = `${outExe}.old`;
+  if (fs.existsSync(oldExe)) {
+    try {
+      fs.unlinkSync(oldExe);
+    } catch {
+      // 旧实例仍未退出时保留 .old 文件，等待下次清理
+    }
+  }
 
   const trayDir = path.join(ROOT_DIR, "desktop-tray");
   const csFiles = fs
@@ -167,23 +175,31 @@ function buildTrayExe() {
     throw new Error("desktop-tray 目录中没有找到任何 .cs 源码文件。");
   }
 
-  execFileSync(
-    csc,
-    [
-      "/nologo",
-      "/utf8output",
-      "/target:winexe",
-      "/optimize+",
-      "/platform:anycpu",
-      "/r:System.Windows.Forms.dll",
-      "/r:System.Drawing.dll",
-      "/r:System.Web.Extensions.dll",
-      "/r:Microsoft.CSharp.dll",
-      `/out:${outExe}`,
-      ...csFiles,
-    ],
-    { stdio: "inherit" }
-  );
+  const cscArgs = [
+    "/nologo",
+    "/utf8output",
+    "/target:winexe",
+    "/optimize+",
+    "/platform:anycpu",
+    "/r:System.Windows.Forms.dll",
+    "/r:System.Drawing.dll",
+    "/r:System.Web.Extensions.dll",
+    "/r:Microsoft.CSharp.dll",
+    `/out:${outExe}`,
+    ...csFiles,
+  ];
+
+  try {
+    execFileSync(csc, cscArgs, { stdio: "inherit" });
+  } catch (err) {
+    // 若当前托盘 exe 正在运行导致覆盖写锁，先将运行中镜像重命名为 .old 后重新编译
+    if (fs.existsSync(outExe)) {
+      fs.renameSync(outExe, oldExe);
+      execFileSync(csc, cscArgs, { stdio: "inherit" });
+    } else {
+      throw err;
+    }
+  }
 
   // 注册 Windows 开始菜单快捷方式，保证 Windows 搜索立即可见
   execFileSync(outExe, ["--register-shortcut"], { stdio: "inherit" });

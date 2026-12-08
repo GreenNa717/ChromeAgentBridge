@@ -29,6 +29,8 @@ namespace ChromeAgentBridgeTray
         private Icon _iconOffline;
         private int _lastIconState = -1;
         private int _trayUpdatingFlag;
+        private bool _hasNotifiedStartupUpdate;
+        private UpdateCheckResult _pendingUpdate;
 
         /// <summary>
         /// 初始化托盘图标、守护服务及主界面
@@ -80,6 +82,14 @@ namespace ChromeAgentBridgeTray
                 ContextMenuStrip = BuildTrayMenu(),
             };
             _notifyIcon.DoubleClick += (s, e) => ShowMainWindow();
+            _notifyIcon.BalloonTipClicked += (s, e) =>
+            {
+                if (_pendingUpdate != null && _pendingUpdate.HasUpdate)
+                {
+                    ShowMainWindow();
+                    _mainForm.ApplyUpdateCheckFromHost(_pendingUpdate, true);
+                }
+            };
 
             _mainForm = new MainForm(_config, _manager, UpdateTrayIconStatus, ExitApplication);
 
@@ -95,6 +105,7 @@ namespace ChromeAgentBridgeTray
 
             RegisterActivateSignal();
             UpdateTrayIconStatus();
+            ScheduleStartupUpdateCheck();
         }
 
         /// <summary>
@@ -194,6 +205,11 @@ namespace ChromeAgentBridgeTray
             {
                 System.Diagnostics.Process.Start("explorer.exe", _manager.ExtensionDir);
             });
+            menu.Items.Add("检查 GitHub 更新", null, (s, e) =>
+            {
+                ShowMainWindow();
+                _mainForm.TriggerManualUpdateCheck();
+            });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("隐藏窗口到托盘", null, (s, e) => _mainForm.Hide());
             menu.Items.Add("完全退出", null, (s, e) => ExitApplication());
@@ -226,6 +242,53 @@ namespace ChromeAgentBridgeTray
             }
             _mainForm.Activate();
             _mainForm.RefreshStatus();
+        }
+
+        /// <summary>
+        /// 启动后延迟 2 秒自动检测一次 GitHub 更新，发现新版时显示气泡并同步主窗体状态
+        /// </summary>
+        private void ScheduleStartupUpdateCheck()
+        {
+            int port = _config.Port;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Thread.Sleep(2000);
+                if (_mainForm.IsDisposed) return;
+
+                UpdateCheckResult res = null;
+                try
+                {
+                    res = _manager.CheckForUpdates(port, false);
+                }
+                catch
+                {
+                    return;
+                }
+
+                if (res == null || _mainForm.IsDisposed) return;
+                try
+                {
+                    if (_mainForm.IsHandleCreated)
+                    {
+                        _mainForm.BeginInvoke(new Action(delegate
+                        {
+                            if (_mainForm.IsDisposed) return;
+                            _mainForm.ApplyUpdateCheckFromHost(res, false);
+                            if (res.Ok && res.HasUpdate && !_hasNotifiedStartupUpdate)
+                            {
+                                _hasNotifiedStartupUpdate = true;
+                                _pendingUpdate = res;
+                                string tip = string.Format("{0}\n点击此通知可选择是否立即更新。", res.Reason);
+                                _notifyIcon.ShowBalloonTip(6000, "ChromeAgentBridge 发现更新", tip, ToolTipIcon.Info);
+                            }
+                        }));
+                    }
+                }
+                catch
+                {
+                    // 忽略退出阶段回调异常
+                }
+            });
         }
 
         /// <summary>

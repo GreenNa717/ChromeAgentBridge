@@ -235,3 +235,18 @@ button.active-choice {
   grid-template-columns: repeat(2, 1fr);
   gap: var(--space-sm);
 }
+
+.update-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-sm);
+}
+
+.update-actions button {
+  flex: 1;
+}
+
+[hidden] {
+  display: none !important;
+}

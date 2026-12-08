@@ -71,6 +71,16 @@
     <button id="clearLogsBtn" type="button">清空日志</button>
   </section>
 
+  <section class="card">
+    <div class="label">版本与自动更新检测</div>
+    <div id="updateStatusText" class="status-text">正在检测更新...</div>
+    <div class="update-actions">
+      <button id="checkUpdateBtn" type="button">检查更新</button>
+      <button id="applyUpdateBtn" class="primary" type="button" hidden>立即更新</button>
+      <button id="dismissUpdateBtn" type="button" hidden>暂不更新</button>
+    </div>
+  </section>
+
   <script src="dist/popup.js"></script>
 </body>
 </html>

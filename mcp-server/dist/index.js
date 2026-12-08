@@ -24,6 +24,344 @@ var BRIDGE_CONFIG = {
 import crypto from "node:crypto";
 import http from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
+
+// mcp-server/src/bridge/updater.js
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+var MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+var PROJECT_ROOT = path.resolve(MODULE_DIR, "..", "..", "..");
+var DEFAULT_GITHUB_OWNER = "GreenNa717";
+var DEFAULT_GITHUB_REPO = "ChromeAgentBridge";
+var DEFAULT_BRANCH = "main";
+var CACHE_TTL_MS = 10 * 60 * 1e3;
+function runCommand(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      command,
+      args,
+      {
+        cwd: options.cwd || PROJECT_ROOT,
+        timeout: options.timeoutMs || 15e3,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = (stderr || stdout || err.message || String(err)).trim();
+          reject(new Error(detail));
+          return;
+        }
+        resolve({ stdout: String(stdout || ""), stderr: String(stderr || "") });
+      }
+    );
+  });
+}
+function compareSemver(versionA, versionB) {
+  const pa = String(versionA || "0.0.0").replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = String(versionB || "0.0.0").replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const va = pa[i] || 0;
+    const vb = pb[i] || 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
+  }
+  return 0;
+}
+function parseGithubRepo(remoteUrl) {
+  const match = String(remoteUrl || "").match(/github\.com[:/]([^/]+)\/([^/.]+?)(?:\.git)?$/i);
+  if (!match) {
+    return { owner: DEFAULT_GITHUB_OWNER, repo: DEFAULT_GITHUB_REPO };
+  }
+  return { owner: match[1], repo: match[2] };
+}
+async function fetchWithTimeout(url, timeoutMs = 6e3) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      method: "GET",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "ChromeAgentBridge-Updater"
+      }
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+var UpdateManager = class {
+  /**
+   * 初始化更新管理器
+   * @param {string} [projectRoot] 仓库根目录路径
+   */
+  constructor(projectRoot = PROJECT_ROOT) {
+    this.projectRoot = projectRoot;
+    this.cachedResult = null;
+    this.cachedAt = 0;
+    this.applyingPromise = null;
+  }
+  /**
+   * 构造 Git 参数列表（当环境提供自定义 CA 证书时启用 OpenSSL 后端以严格校验证书）
+   * @param {string[]} args 原始 Git 子命令参数
+   * @returns {string[]} 最终参数数组
+   */
+  buildGitArgs(args) {
+    if (process.env.GIT_SSL_CAINFO) {
+      return ["-c", "http.sslBackend=openssl", ...args];
+    }
+    return args;
+  }
+  /**
+   * 读取本地仓库 `package.json`、分支与当前提交哈希
+   * @returns {Promise<{ currentVersion: string, currentCommit: string, currentCommitShort: string, branch: string, owner: string, repo: string, isGitRepo: boolean, dirty: boolean }>}
+   */
+  async getLocalRepoInfo() {
+    let currentVersion = "0.0.0";
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(this.projectRoot, "package.json"), "utf8"));
+      if (pkg?.version) currentVersion = String(pkg.version);
+    } catch {
+    }
+    let currentCommit = "";
+    let currentCommitShort = "";
+    let branch = DEFAULT_BRANCH;
+    let owner = DEFAULT_GITHUB_OWNER;
+    let repo = DEFAULT_GITHUB_REPO;
+    let isGitRepo = false;
+    let dirty = false;
+    try {
+      const headRes = await runCommand("git", ["rev-parse", "HEAD"], {
+        cwd: this.projectRoot,
+        timeoutMs: 4e3
+      });
+      currentCommit = headRes.stdout.trim();
+      currentCommitShort = currentCommit.slice(0, 7);
+      isGitRepo = Boolean(currentCommit);
+      const branchRes = await runCommand("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+        cwd: this.projectRoot,
+        timeoutMs: 4e3
+      });
+      const detectedBranch = branchRes.stdout.trim();
+      if (detectedBranch && detectedBranch !== "HEAD") {
+        branch = detectedBranch;
+      }
+      const remoteRes = await runCommand("git", ["remote", "get-url", "origin"], {
+        cwd: this.projectRoot,
+        timeoutMs: 4e3
+      });
+      const parsed = parseGithubRepo(remoteRes.stdout.trim());
+      owner = parsed.owner;
+      repo = parsed.repo;
+      const statusRes = await runCommand("git", ["status", "--porcelain"], {
+        cwd: this.projectRoot,
+        timeoutMs: 4e3
+      });
+      dirty = statusRes.stdout.trim().length > 0;
+    } catch {
+    }
+    return {
+      currentVersion,
+      currentCommit,
+      currentCommitShort,
+      branch,
+      owner,
+      repo,
+      isGitRepo,
+      dirty
+    };
+  }
+  /**
+   * 判断远端最新提交是否已经存在于本地历史中（即本地领先远端、无需提示更新）
+   * @param {string} latestCommit 远端提交 SHA
+   * @returns {Promise<boolean>} 本地是否已包含该提交
+   */
+  async isCommitAlreadyInLocalHistory(latestCommit) {
+    if (!latestCommit) return false;
+    try {
+      await runCommand("git", ["merge-base", "--is-ancestor", latestCommit, "HEAD"], {
+        cwd: this.projectRoot,
+        timeoutMs: 4e3
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  /**
+   * 检测 GitHub 远端是否存在新版本或新提交
+   * @param {{ force?: boolean }} [options] 检测选项
+   * @returns {Promise<Record<string, any>>} 标准化检测结果
+   */
+  async checkForUpdates(options = {}) {
+    const force = Boolean(options?.force);
+    const now = Date.now();
+    if (!force && this.cachedResult && now - this.cachedAt < CACHE_TTL_MS) {
+      return { ...this.cachedResult, cached: true };
+    }
+    const local = await this.getLocalRepoInfo();
+    const repoUrl = `https://github.com/${local.owner}/${local.repo}`;
+    const apiCommitUrl = `https://api.github.com/repos/${local.owner}/${local.repo}/commits/${encodeURIComponent(local.branch)}`;
+    const rawPkgUrl = `https://raw.githubusercontent.com/${local.owner}/${local.repo}/${encodeURIComponent(local.branch)}/package.json`;
+    let latestCommit = "";
+    let latestCommitShort = "";
+    let latestMessage = "";
+    let latestDate = "";
+    let latestVersion = local.currentVersion;
+    let errorMsg = "";
+    try {
+      const [commitResp, pkgResp] = await Promise.all([
+        fetchWithTimeout(apiCommitUrl, 6e3),
+        fetchWithTimeout(rawPkgUrl, 6e3).catch(() => null)
+      ]);
+      if (!commitResp.ok) {
+        throw new Error(`GitHub API HTTP ${commitResp.status}`);
+      }
+      const commitJson = await commitResp.json();
+      latestCommit = String(commitJson?.sha || "").trim();
+      latestCommitShort = latestCommit ? latestCommit.slice(0, 7) : "";
+      latestMessage = String(commitJson?.commit?.message || "").split(/\r?\n/)[0].trim();
+      latestDate = String(commitJson?.commit?.author?.date || "").trim();
+      if (pkgResp && pkgResp.ok) {
+        const remotePkg = await pkgResp.json();
+        if (remotePkg?.version) {
+          latestVersion = String(remotePkg.version).trim();
+        }
+      }
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err);
+    }
+    const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+    if (errorMsg) {
+      return {
+        ok: false,
+        hasUpdate: false,
+        cached: false,
+        checkedAt,
+        currentVersion: local.currentVersion,
+        latestVersion,
+        currentCommit: local.currentCommitShort,
+        latestCommit: latestCommitShort,
+        latestMessage: "",
+        latestDate: "",
+        branch: local.branch,
+        repoUrl,
+        canAutoUpdate: local.isGitRepo && !local.dirty,
+        dirty: local.dirty,
+        reason: `\u68C0\u67E5\u66F4\u65B0\u5931\u8D25: ${errorMsg}`,
+        error: errorMsg
+      };
+    }
+    const versionHigher = compareSemver(latestVersion, local.currentVersion) > 0;
+    let hasUpdate = false;
+    let reason = "\u5DF2\u662F\u6700\u65B0\u7248\u672C";
+    if (versionHigher) {
+      hasUpdate = true;
+      reason = `\u53D1\u73B0\u65B0\u7248\u672C v${latestVersion}\uFF08\u5F53\u524D v${local.currentVersion}\uFF09`;
+    } else if (local.isGitRepo && latestCommit && local.currentCommit && latestCommit !== local.currentCommit) {
+      const ahead = await this.isCommitAlreadyInLocalHistory(latestCommit);
+      if (ahead) {
+        hasUpdate = false;
+        reason = `\u672C\u5730\u63D0\u4EA4\u9886\u5148\u8FDC\u7AEF\uFF08v${local.currentVersion} \xB7 ${local.currentCommitShort}\uFF09`;
+      } else {
+        hasUpdate = true;
+        reason = `\u53D1\u73B0\u65B0\u63D0\u4EA4 ${latestCommitShort}${latestMessage ? `\uFF1A${latestMessage}` : ""}`;
+      }
+    } else if (!local.isGitRepo && compareSemver(latestVersion, local.currentVersion) === 0) {
+      hasUpdate = false;
+      reason = `\u5DF2\u662F\u6700\u65B0\u7248\u672C (v${local.currentVersion})`;
+    } else {
+      hasUpdate = false;
+      reason = `\u5DF2\u662F\u6700\u65B0\u7248\u672C (v${local.currentVersion}${local.currentCommitShort ? ` \xB7 ${local.currentCommitShort}` : ""})`;
+    }
+    const result = {
+      ok: true,
+      hasUpdate,
+      cached: false,
+      checkedAt,
+      currentVersion: local.currentVersion,
+      latestVersion,
+      currentCommit: local.currentCommitShort,
+      latestCommit: latestCommitShort,
+      latestMessage,
+      latestDate,
+      branch: local.branch,
+      repoUrl,
+      canAutoUpdate: local.isGitRepo && !local.dirty,
+      dirty: local.dirty,
+      reason
+    };
+    this.cachedResult = result;
+    this.cachedAt = now;
+    return result;
+  }
+  /**
+   * 拉取 GitHub 最新代码并重新构建运行产物（JS Bundle + Firefox 扩展 + 桌面托盘 exe）
+   * @returns {Promise<Record<string, any>>} 更新执行结果
+   */
+  async applyUpdate() {
+    if (this.applyingPromise) {
+      return this.applyingPromise;
+    }
+    this.applyingPromise = this.performUpdate();
+    try {
+      return await this.applyingPromise;
+    } finally {
+      this.applyingPromise = null;
+    }
+  }
+  /**
+   * 执行实际 Git 快进拉取与全量构建流水线
+   * @returns {Promise<Record<string, any>>} 执行结果
+   */
+  async performUpdate() {
+    const before = await this.getLocalRepoInfo();
+    if (!before.isGitRepo) {
+      return {
+        ok: false,
+        updated: false,
+        error: "\u5F53\u524D\u76EE\u5F55\u4E0D\u662F Git \u4ED3\u5E93\uFF0C\u8BF7\u524D\u5F80 GitHub \u4E0B\u8F7D\u6700\u65B0\u7248\u672C\u3002"
+      };
+    }
+    if (before.dirty) {
+      return {
+        ok: false,
+        updated: false,
+        error: "\u68C0\u6D4B\u5230\u672C\u5730\u5DE5\u4F5C\u533A\u5B58\u5728\u672A\u63D0\u4EA4\u6539\u52A8\uFF0C\u5DF2\u4E2D\u6B62\u81EA\u52A8\u66F4\u65B0\u4EE5\u4FDD\u62A4\u672C\u5730\u4FEE\u6539\u3002"
+      };
+    }
+    await runCommand(
+      "git",
+      this.buildGitArgs(["pull", "--ff-only", "origin", before.branch]),
+      { cwd: this.projectRoot, timeoutMs: 45e3 }
+    );
+    const after = await this.getLocalRepoInfo();
+    const changed = after.currentCommit !== before.currentCommit || after.currentVersion !== before.currentVersion;
+    if (changed) {
+      await runCommand(
+        process.execPath,
+        [path.join(this.projectRoot, "scripts", "build.mjs")],
+        { cwd: this.projectRoot, timeoutMs: 6e4 }
+      );
+    }
+    this.cachedResult = null;
+    this.cachedAt = 0;
+    return {
+      ok: true,
+      updated: changed,
+      previousVersion: before.currentVersion,
+      currentVersion: after.currentVersion,
+      previousCommit: before.currentCommitShort,
+      currentCommit: after.currentCommitShort,
+      message: changed ? `\u5DF2\u66F4\u65B0\u5230 v${after.currentVersion} (${after.currentCommitShort}) \u5E76\u5B8C\u6210\u91CD\u5EFA\u3002\u82E5\u5B88\u62A4\u8FDB\u7A0B\u6216\u6269\u5C55\u6709\u66F4\u65B0\uFF0C\u5EFA\u8BAE\u91CD\u542F\u670D\u52A1/\u91CD\u8F7D\u6269\u5C55\u3002` : `\u5F53\u524D\u5DF2\u5904\u4E8E\u6700\u65B0\u63D0\u4EA4 (${after.currentCommitShort})\uFF0C\u65E0\u9700\u91CD\u590D\u66F4\u65B0\u3002`
+    };
+  }
+};
+
+// mcp-server/src/bridge/ws-hub.js
 var BridgeHubManager = class {
   /**
    * 初始化桥接管理器实例
@@ -48,6 +386,7 @@ var BridgeHubManager = class {
     this.readyWaiters = [];
     this.pendingRequests = /* @__PURE__ */ new Map();
     this.wsWatchdogTimer = null;
+    this.updater = new UpdateManager();
     this.stopping = false;
   }
   /**
@@ -465,6 +804,34 @@ var BridgeHubManager = class {
       } catch (err) {
         this.sendJson(res, 500, {
           ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+      return;
+    }
+    if (req.method === "GET" && reqUrl.pathname === "/update-check") {
+      try {
+        const forceParam = reqUrl.searchParams.get("force");
+        const force = forceParam === "1" || forceParam === "true";
+        const result = await this.updater.checkForUpdates({ force });
+        this.sendJson(res, 200, result);
+      } catch (err) {
+        this.sendJson(res, 500, {
+          ok: false,
+          hasUpdate: false,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+      return;
+    }
+    if (req.method === "POST" && reqUrl.pathname === "/update-apply") {
+      try {
+        const result = await this.updater.applyUpdate();
+        this.sendJson(res, result.ok ? 200 : 409, result);
+      } catch (err) {
+        this.sendJson(res, 500, {
+          ok: false,
+          updated: false,
           error: err instanceof Error ? err.message : String(err)
         });
       }
@@ -1075,6 +1442,14 @@ function registerStatusTools(server, hub) {
       browser: browserSchemaField
     },
     ({ browser }) => withToolErrorHandling(() => hub.getFullStatus(browser))
+  );
+  server.tool(
+    "chrome_check_update",
+    "Check whether a newer version or commit of ChromeAgentBridge is available on GitHub compared to the local repository.",
+    {
+      force: z2.boolean().optional().describe("Bypass the 10-minute cache and query GitHub directly")
+    },
+    ({ force }) => withToolErrorHandling(() => hub.updater.checkForUpdates({ force: Boolean(force) }))
   );
   server.tool(
     "chrome_detach_debugger",
