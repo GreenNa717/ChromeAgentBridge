@@ -30,8 +30,14 @@ export class BridgeHubManager {
     this.httpServer = null;
     /** WebSocket 无独立端口升级服务（Hub 模式下有效） */
     this.wss = null;
-    /** 当前连接的 Chrome 扩展 WebSocket 客户端 */
-    this.activeExtension = null;
+    /** 已连接的浏览器扩展客户端表（browserId -> BrowserEntry） */
+    this.browsers = new Map();
+    /** WebSocket 实例到 browserId 的反向索引 */
+    this.socketToBrowserId = new Map();
+    /** 当前默认路由目标 browserId */
+    this.defaultBrowserId = null;
+    /** 自增连接序号 */
+    this.browserSeq = 0;
     /** 当前连接过来的其他 MCP Peer 客户端集合 */
     this.peerClients = new Set();
     /** 请求 ID 到来源 Peer 的路由表，用于将扩展响应精准回传 */
@@ -40,9 +46,9 @@ export class BridgeHubManager {
     this.peerSocket = null;
     /** Peer 模式重连定时器 */
     this.peerReconnectTimer = null;
-    /** 扩展最近一次连接时间（ISO 字符串） */
+    /** 默认浏览器最近一次连接时间（ISO 字符串） */
     this.clientConnectedAt = null;
-    /** 扩展最近一次心跳时间（ISO 字符串） */
+    /** 默认浏览器最近一次心跳时间（ISO 字符串） */
     this.lastHeartbeatAt = null;
     /** 最近一次网络错误信息 */
     this.lastNetworkError = null;
@@ -75,11 +81,13 @@ export class BridgeHubManager {
   }
 
   /**
-   * 批量拒绝所有尚未收到回复的挂起请求
+   * 批量拒绝所有或指定浏览器上尚未收到回复的挂起请求
    * @param {string} reason 失败原因描述
+   * @param {string | null} [browserId=null] 若指定则仅拒绝该浏览器的请求
    */
-  rejectAllPending(reason) {
+  rejectAllPending(reason, browserId = null) {
     for (const [reqId, pending] of this.pendingRequests.entries()) {
+      if (browserId && pending.browserId && pending.browserId !== browserId) continue;
       clearTimeout(pending.timer);
       pending.reject(new Error(reason));
       this.pendingRequests.delete(reqId);
@@ -119,7 +127,7 @@ export class BridgeHubManager {
       if (role === "mcp-peer") {
         this.handlePeerConnection(ws);
       } else {
-        this.handleExtensionConnection(ws);
+        this.handleExtensionConnection(ws, req);
       }
     });
 
@@ -233,13 +241,16 @@ export class BridgeHubManager {
       this.peerReconnectTimer = null;
     }
     this.rejectAllPending("Bridge hub stopping.");
-    const ext = this.activeExtension;
-    this.activeExtension = null;
-    try {
-      ext?.close(1000, "Server shutting down");
-    } catch {
-      // 忽略
+    for (const entry of this.browsers.values()) {
+      try {
+        entry.ws?.close(1000, "Server shutting down");
+      } catch {
+        // 忽略
+      }
     }
+    this.browsers.clear();
+    this.socketToBrowserId.clear();
+    this.defaultBrowserId = null;
     const peer = this.peerSocket;
     this.peerSocket = null;
     try {
@@ -289,6 +300,19 @@ export class BridgeHubManager {
   }
 
   /**
+   * 校验是否为受信任的浏览器扩展协议 Origin（支持 Chrome/Edge/Brave/Opera/Vivaldi/Firefox）
+   * @param {string} origin HTTP Origin 头
+   * @returns {boolean} 是否允许
+   */
+  isExtensionOrigin(origin) {
+    return (
+      origin.startsWith("chrome-extension://") ||
+      origin.startsWith("moz-extension://") ||
+      origin.startsWith("extension://")
+    );
+  }
+
+  /**
    * 校验 WebSocket 握手请求来源，防止任意网页通过本地回环地址劫持扩展或 Peer 通道
    * @param {http.IncomingMessage} req HTTP 升级请求
    * @returns {boolean} 是否允许握手
@@ -303,9 +327,9 @@ export class BridgeHubManager {
       return origin === "";
     }
 
-    // Chrome 扩展连接允许 chrome-extension:// 来源（或本地非浏览器调试客户端无 Origin）
+    // 多浏览器扩展连接允许 chrome-extension://、moz-extension://、extension:// 来源（或本地非浏览器调试客户端无 Origin）
     if (!origin) return true;
-    return origin.startsWith("chrome-extension://");
+    return this.isExtensionOrigin(origin);
   }
 
   /**
@@ -316,7 +340,7 @@ export class BridgeHubManager {
   isAllowedHttpRequest(req) {
     const origin = String(req.headers.origin || "").trim();
     if (!origin) return true;
-    return origin.startsWith("chrome-extension://");
+    return this.isExtensionOrigin(origin);
   }
 
   /**
@@ -331,6 +355,84 @@ export class BridgeHubManager {
   }
 
   /**
+   * 根据目标标识（`browserId` 或浏览器内核名如 `edge`/`chrome`/`firefox`）查找在线浏览器客户端
+   * @param {string} [targetBrowser] 可选目标标识，未传则使用默认浏览器
+   * @returns {Record<string, any> | null} 命中的浏览器连接条目
+   */
+  resolveBrowserEntry(targetBrowser) {
+    if (targetBrowser && typeof targetBrowser === "string") {
+      const q = targetBrowser.trim().toLowerCase();
+      const exact = this.browsers.get(q);
+      if (exact && exact.ws?.readyState === WebSocket.OPEN) {
+        return exact;
+      }
+      for (const entry of this.browsers.values()) {
+        if (entry.ws?.readyState !== WebSocket.OPEN) continue;
+        if (
+          entry.browser.toLowerCase() === q ||
+          entry.browserName.toLowerCase().includes(q)
+        ) {
+          return entry;
+        }
+      }
+      return null;
+    }
+
+    if (this.defaultBrowserId) {
+      const def = this.browsers.get(this.defaultBrowserId);
+      if (def && def.ws?.readyState === WebSocket.OPEN) return def;
+    }
+
+    for (const entry of this.browsers.values()) {
+      if (entry.ws?.readyState === WebSocket.OPEN) {
+        this.defaultBrowserId = entry.browserId;
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 导出当前所有已连接浏览器的精简摘要列表
+   * @returns {Array<Record<string, any>>} 浏览器列表
+   */
+  getConnectedBrowsersSummary() {
+    const list = [];
+    for (const entry of this.browsers.values()) {
+      if (entry.ws?.readyState !== WebSocket.OPEN) continue;
+      list.push({
+        browserId: entry.browserId,
+        browser: entry.browser,
+        browserName: entry.browserName,
+        version: entry.version,
+        origin: entry.origin || undefined,
+        capabilities: entry.capabilities,
+        isDefault: entry.browserId === this.defaultBrowserId,
+        connectedAt: entry.connectedAt,
+        lastHeartbeatAt: entry.lastHeartbeatAt,
+      });
+    }
+    return list;
+  }
+
+  /**
+   * 为新握手注册的浏览器生成人类可读且不冲突的 browserId（如 chrome、edge、edge-2、firefox）
+   * @param {string} browserType 浏览器内核/品牌标识
+   * @returns {string} 唯一 ID
+   */
+  allocateBrowserId(browserType) {
+    const base = String(browserType || "browser")
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, "") || "browser";
+    if (!this.browsers.has(base)) return base;
+    let n = 2;
+    while (this.browsers.has(`${base}-${n}`)) {
+      n += 1;
+    }
+    return `${base}-${n}`;
+  }
+
+  /**
    * 处理本机 HTTP 请求（供桌面托盘程序查询实时状态与发送联动控制指令）
    * @param {http.IncomingMessage} req 请求对象
    * @param {http.ServerResponse} res 响应对象
@@ -342,9 +444,9 @@ export class BridgeHubManager {
     }
 
     const reqUrl = new URL(req.url || "/", `http://${this.config.host}:${this.config.port}`);
-    const extensionConnected = Boolean(
-      this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN
-    );
+    const defaultEntry = this.resolveBrowserEntry();
+    const browsers = this.getConnectedBrowsersSummary();
+    const extensionConnected = browsers.length > 0;
 
     if (req.method === "GET" && reqUrl.pathname === "/health") {
       this.sendJson(res, 200, {
@@ -354,8 +456,10 @@ export class BridgeHubManager {
         mode: this.mode,
         wsUrl: this.getWsUrl(),
         extensionConnected,
-        clientConnectedAt: this.clientConnectedAt,
-        lastHeartbeatAt: this.lastHeartbeatAt,
+        defaultBrowserId: this.defaultBrowserId,
+        browsers,
+        clientConnectedAt: defaultEntry?.connectedAt || this.clientConnectedAt,
+        lastHeartbeatAt: defaultEntry?.lastHeartbeatAt || this.lastHeartbeatAt,
         peerCount: this.peerClients.size,
       });
       return;
@@ -367,16 +471,21 @@ export class BridgeHubManager {
           ok: true,
           mode: this.mode,
           extensionConnected: false,
+          defaultBrowserId: null,
+          browsers: [],
           peerCount: this.peerClients.size,
         });
         return;
       }
       try {
-        const status = await this.callExtension("status", {}, 2000);
+        const targetBrowser = reqUrl.searchParams.get("browser") || undefined;
+        const status = await this.callExtension("status", targetBrowser ? { browser: targetBrowser } : {}, 2000);
         this.sendJson(res, 200, {
           ok: true,
           mode: this.mode,
           extensionConnected: true,
+          defaultBrowserId: this.defaultBrowserId,
+          browsers,
           peerCount: this.peerClients.size,
           ...status,
         });
@@ -385,6 +494,8 @@ export class BridgeHubManager {
           ok: false,
           mode: this.mode,
           extensionConnected,
+          defaultBrowserId: this.defaultBrowserId,
+          browsers,
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -410,7 +521,9 @@ export class BridgeHubManager {
           this.sendJson(res, 400, { ok: false, error: "Unsupported control action" });
           return;
         }
-        const result = await this.callExtension(action, body.params || {}, 2500);
+        const params = { ...(body.params || {}) };
+        if (body.browser) params.browser = body.browser;
+        const result = await this.callExtension(action, params, 2500);
         this.sendJson(res, 200, { ok: true, result });
       } catch (err) {
         this.sendJson(res, 500, {
@@ -425,27 +538,49 @@ export class BridgeHubManager {
   }
 
   /**
-   * 处理 Chrome 扩展接入的 WebSocket 连接
+   * 处理浏览器扩展接入的 WebSocket 连接（支持多浏览器实例并发在线）
    * @param {WebSocket} ws 扩展侧 Socket
+   * @param {http.IncomingMessage} [req] 握手请求对象
    */
-  handleExtensionConnection(ws) {
-    if (this.activeExtension && this.activeExtension !== ws && this.activeExtension.readyState === WebSocket.OPEN) {
-      console.error("[chrome-agent-bridge] 检测到新的扩展连接，替换旧连接");
-      try {
-        this.activeExtension.close(1000, "Replaced by newer connection");
-      } catch {
-        // 忽略
-      }
+  handleExtensionConnection(ws, req) {
+    this.browserSeq += 1;
+    const origin = String(req?.headers?.origin || "").trim();
+    const fallbackType = origin.startsWith("moz-extension://") ? "firefox" : "chromium";
+    const tempId = `${fallbackType}-${this.browserSeq}`;
+    const nowIso = new Date().toISOString();
+
+    const entry = {
+      browserId: tempId,
+      instanceId: null,
+      browser: fallbackType,
+      browserName: fallbackType === "firefox" ? "Firefox" : "Chromium Browser",
+      version: "",
+      origin,
+      capabilities: {
+        debugger: fallbackType !== "firefox",
+        tabGroups: fallbackType !== "firefox",
+        scripting: true,
+        webNavigation: true,
+      },
+      ws,
+      connectedAt: nowIso,
+      lastHeartbeatAt: nowIso,
+    };
+
+    this.browsers.set(tempId, entry);
+    this.socketToBrowserId.set(ws, tempId);
+    if (!this.defaultBrowserId || !this.browsers.has(this.defaultBrowserId)) {
+      this.defaultBrowserId = tempId;
     }
 
-    this.activeExtension = ws;
     ws.isAlive = true;
     ws.on("pong", () => {
       ws.isAlive = true;
     });
-    this.clientConnectedAt = new Date().toISOString();
-    this.lastHeartbeatAt = this.clientConnectedAt;
-    console.error(`[chrome-agent-bridge] Chrome 扩展已连接: ${this.clientConnectedAt}`);
+
+    this.clientConnectedAt = nowIso;
+    this.lastHeartbeatAt = nowIso;
+    console.error(`[chrome-agent-bridge] 浏览器扩展已连接 [${tempId}]: ${nowIso}`);
     this.notifyReady();
 
     ws.on("message", (raw) => {
@@ -456,8 +591,62 @@ export class BridgeHubManager {
         return;
       }
 
+      if (msg.type === "hello") {
+        const curId = this.socketToBrowserId.get(ws);
+        const curEntry = curId ? this.browsers.get(curId) : null;
+        if (!curEntry) return;
+
+        const nextType = String(msg.browser || curEntry.browser || "chromium").toLowerCase();
+        const instanceId = typeof msg.instanceId === "string" && msg.instanceId ? msg.instanceId : null;
+        let reuseBrowserId = null;
+
+        // 若相同 instanceId 存在旧连接，精准替换旧连接并继承原 browserId
+        if (instanceId) {
+          for (const [oldId, oldEntry] of this.browsers.entries()) {
+            if (oldEntry.ws !== ws && oldEntry.instanceId === instanceId) {
+              reuseBrowserId = oldId;
+              this.socketToBrowserId.delete(oldEntry.ws);
+              this.browsers.delete(oldId);
+              try {
+                oldEntry.ws.close(1000, "Replaced by same instance reconnect");
+              } catch {
+                // 忽略
+              }
+              break;
+            }
+          }
+        }
+
+        const wasDefault = this.defaultBrowserId === curEntry.browserId;
+        this.browsers.delete(curEntry.browserId);
+
+        const nextId = reuseBrowserId || this.allocateBrowserId(nextType);
+        curEntry.browserId = nextId;
+        curEntry.instanceId = instanceId;
+        curEntry.browser = nextType;
+        curEntry.browserName = String(msg.browserName || nextType);
+        curEntry.version = String(msg.version || "");
+        if (msg.capabilities && typeof msg.capabilities === "object") {
+          curEntry.capabilities = { ...curEntry.capabilities, ...msg.capabilities };
+        }
+
+        this.browsers.set(nextId, curEntry);
+        this.socketToBrowserId.set(ws, nextId);
+        if (wasDefault || !this.defaultBrowserId || !this.browsers.has(this.defaultBrowserId)) {
+          this.defaultBrowserId = nextId;
+        }
+        console.error(
+          `[chrome-agent-bridge] 浏览器注册完成: ${curEntry.browserName} (${nextId}${curEntry.version ? ` v${curEntry.version}` : ""})`
+        );
+        return;
+      }
+
       if (msg.type === "ping") {
-        this.lastHeartbeatAt = new Date().toISOString();
+        const curId = this.socketToBrowserId.get(ws);
+        const curEntry = curId ? this.browsers.get(curId) : null;
+        const tsIso = new Date().toISOString();
+        if (curEntry) curEntry.lastHeartbeatAt = tsIso;
+        this.lastHeartbeatAt = tsIso;
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
         }
@@ -489,12 +678,27 @@ export class BridgeHubManager {
     });
 
     ws.on("close", () => {
-      if (this.activeExtension !== ws) return;
-      this.activeExtension = null;
-      console.error("[chrome-agent-bridge] Chrome 扩展已断开");
-      this.rejectAllPending("Chrome extension disconnected while executing command.");
+      const closedId = this.socketToBrowserId.get(ws);
+      this.socketToBrowserId.delete(ws);
+      if (!closedId) return;
+      const curEntry = this.browsers.get(closedId);
+      if (!curEntry || curEntry.ws !== ws) return;
+
+      this.browsers.delete(closedId);
+      console.error(`[chrome-agent-bridge] 浏览器扩展已断开 [${closedId}]`);
+
+      if (this.defaultBrowserId === closedId) {
+        const nextEntry = this.resolveBrowserEntry();
+        this.defaultBrowserId = nextEntry ? nextEntry.browserId : null;
+      }
+
+      this.rejectAllPending(
+        `Browser extension "${closedId}" disconnected while executing command.`,
+        closedId
+      );
 
       for (const [reqId, route] of this.peerRouteMap.entries()) {
+        if (route?.browserId && route.browserId !== closedId) continue;
         const targetPeer = route?.ws;
         if (targetPeer && targetPeer.readyState === WebSocket.OPEN) {
           targetPeer.send(
@@ -502,7 +706,7 @@ export class BridgeHubManager {
               type: "response",
               requestId: reqId,
               ok: false,
-              error: "Chrome extension disconnected while executing command.",
+              error: `Browser extension "${closedId}" disconnected while executing command.`,
             })
           );
         }
@@ -513,6 +717,32 @@ export class BridgeHubManager {
     ws.on("error", (err) => {
       console.error(`[chrome-agent-bridge] 扩展 Socket 异常: ${err.message}`);
     });
+  }
+
+  /**
+   * 切换默认操控的目标浏览器
+   * @param {string} targetBrowser 目标 `browserId` 或浏览器类型（如 `edge`、`chrome`、`firefox`）
+   * @returns {Record<string, any>} 切换后的目标浏览器信息
+   */
+  selectDefaultBrowser(targetBrowser) {
+    const entry = this.resolveBrowserEntry(targetBrowser);
+    if (!entry) {
+      const online = this.getConnectedBrowsersSummary()
+        .map((b) => `${b.browserId} (${b.browserName})`)
+        .join(", ");
+      throw new Error(
+        `Target browser "${targetBrowser}" is not connected. Online browsers: ${online || "none"}`
+      );
+    }
+    this.defaultBrowserId = entry.browserId;
+    return {
+      selectedBrowserId: entry.browserId,
+      browser: entry.browser,
+      browserName: entry.browserName,
+      version: entry.version,
+      capabilities: entry.capabilities,
+      browsers: this.getConnectedBrowsersSummary(),
+    };
   }
 
   /**
@@ -536,40 +766,88 @@ export class BridgeHubManager {
       }
 
       if (msg.type === "peer_status" && msg.requestId) {
-        const connected = Boolean(
-          this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN
-        );
+        const browsers = this.getConnectedBrowsersSummary();
+        const defEntry = this.resolveBrowserEntry();
         peerWs.send(
           JSON.stringify({
             type: "response",
             requestId: msg.requestId,
             ok: true,
             result: {
-              hubConnectedToExtension: connected,
-              clientConnectedAt: this.clientConnectedAt,
-              lastHeartbeatAt: this.lastHeartbeatAt,
+              hubConnectedToExtension: browsers.length > 0,
+              defaultBrowserId: this.defaultBrowserId,
+              browsers,
+              clientConnectedAt: defEntry?.connectedAt || this.clientConnectedAt,
+              lastHeartbeatAt: defEntry?.lastHeartbeatAt || this.lastHeartbeatAt,
             },
           })
         );
         return;
       }
 
-      if (msg.type === "request" && msg.requestId) {
-        if (!this.activeExtension || this.activeExtension.readyState !== WebSocket.OPEN) {
+      if (msg.type === "list_browsers" && msg.requestId) {
+        peerWs.send(
+          JSON.stringify({
+            type: "response",
+            requestId: msg.requestId,
+            ok: true,
+            result: {
+              defaultBrowserId: this.defaultBrowserId,
+              browsers: this.getConnectedBrowsersSummary(),
+            },
+          })
+        );
+        return;
+      }
+
+      if (msg.type === "select_browser" && msg.requestId) {
+        try {
+          const result = this.selectDefaultBrowser(msg.browser);
+          peerWs.send(
+            JSON.stringify({
+              type: "response",
+              requestId: msg.requestId,
+              ok: true,
+              result,
+            })
+          );
+        } catch (err) {
           peerWs.send(
             JSON.stringify({
               type: "response",
               requestId: msg.requestId,
               ok: false,
-              error: `Chrome extension is not connected to ${this.getWsUrl()}. Make sure the Antigravity Chrome Bridge extension is loaded and enabled in your Chrome.`,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          );
+        }
+        return;
+      }
+
+      if (msg.type === "request" && msg.requestId) {
+        const targetEntry = this.resolveBrowserEntry(msg.browser);
+        if (!targetEntry || !targetEntry.ws || targetEntry.ws.readyState !== WebSocket.OPEN) {
+          const hint = msg.browser
+            ? `Target browser "${msg.browser}" is not connected.`
+            : `No browser extension is connected to ${this.getWsUrl()}. Load the companion extension in Chrome/Edge/Brave/Firefox.`;
+          peerWs.send(
+            JSON.stringify({
+              type: "response",
+              requestId: msg.requestId,
+              ok: false,
+              error: hint,
             })
           );
           return;
         }
 
-        this.peerRouteMap.set(msg.requestId, { ws: peerWs, createdAt: Date.now() });
+        this.peerRouteMap.set(msg.requestId, {
+          ws: peerWs,
+          browserId: targetEntry.browserId,
+          createdAt: Date.now(),
+        });
         try {
-          this.activeExtension.send(JSON.stringify(msg));
+          targetEntry.ws.send(JSON.stringify(msg));
         } catch (err) {
           this.peerRouteMap.delete(msg.requestId);
           peerWs.send(
@@ -661,7 +939,7 @@ export class BridgeHubManager {
    */
   isBridgeReady() {
     if (this.mode === "hub") {
-      return Boolean(this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN);
+      return Boolean(this.resolveBrowserEntry());
     }
     if (this.mode === "peer") {
       return Boolean(this.peerSocket && this.peerSocket.readyState === WebSocket.OPEN);
@@ -698,7 +976,7 @@ export class BridgeHubManager {
         if (idx !== -1) this.readyWaiters.splice(idx, 1);
         reject(
           new Error(
-            `Chrome extension is not connected to ${this.getWsUrl()} (mode=${this.mode}). Make sure the Antigravity Chrome Bridge extension is loaded and enabled in your Chrome.`
+            `No browser extension is connected to ${this.getWsUrl()} (mode=${this.mode}). Make sure the ChromeAgentBridge extension is loaded and enabled in Chrome, Edge, Brave, or Firefox.`
           )
         );
       }, waitMs);
@@ -708,7 +986,39 @@ export class BridgeHubManager {
   }
 
   /**
-   * 向 Chrome 扩展派发指令并等待异步回包
+   * 列出当前在线的浏览器实例列表（兼容 Hub 与 Peer 模式）
+   * @returns {Promise<Record<string, any>>} 浏览器列表与默认选择
+   */
+  async listBrowsers() {
+    if (!this.isBridgeReady()) {
+      await this.ensureBridgeReady(1500).catch(() => {});
+    }
+    if (this.mode === "hub") {
+      return {
+        defaultBrowserId: this.defaultBrowserId,
+        browsers: this.getConnectedBrowsersSummary(),
+      };
+    }
+    if (this.mode === "peer" && this.peerSocket && this.peerSocket.readyState === WebSocket.OPEN) {
+      return this.callExtension("__list_browsers__", {}, 3000);
+    }
+    return { defaultBrowserId: null, browsers: [] };
+  }
+
+  /**
+   * 切换默认操控的目标浏览器（兼容 Hub 与 Peer 模式）
+   * @param {string} browser 目标 browserId 或浏览器名（如 edge/chrome/firefox）
+   * @returns {Promise<Record<string, any>>} 切换结果
+   */
+  async selectBrowser(browser) {
+    if (this.mode === "hub") {
+      return this.selectDefaultBrowser(browser);
+    }
+    return this.callExtension("__select_browser__", { browser }, 3000);
+  }
+
+  /**
+   * 向目标浏览器扩展派发指令并等待异步回包（支持 `params.browser` 指定目标浏览器）
    * @param {string} action 动作名称
    * @param {Record<string, any>} [params] 动作参数
    * @param {number} [timeoutMs] 超时毫秒数
@@ -716,27 +1026,66 @@ export class BridgeHubManager {
    */
   async callExtension(action, params = {}, timeoutMs = this.config.defaultTimeoutMs) {
     await this.ensureBridgeReady();
-    const targetSocket = this.mode === "hub" ? this.activeExtension : this.peerSocket;
-    if (!targetSocket || targetSocket.readyState !== WebSocket.OPEN) {
-      throw new Error("Chrome bridge socket is not open.");
+
+    const cleanParams = params && typeof params === "object" ? { ...params } : {};
+    const targetBrowser =
+      typeof cleanParams.browser === "string" && cleanParams.browser.trim()
+        ? cleanParams.browser.trim()
+        : undefined;
+    if ("browser" in cleanParams && action !== "__select_browser__") {
+      delete cleanParams.browser;
+    }
+
+    let targetSocket;
+    let targetBrowserId = null;
+
+    if (this.mode === "hub") {
+      const entry = this.resolveBrowserEntry(targetBrowser);
+      if (!entry || !entry.ws || entry.ws.readyState !== WebSocket.OPEN) {
+        const online = this.getConnectedBrowsersSummary()
+          .map((b) => `${b.browserId} (${b.browserName})`)
+          .join(", ");
+        throw new Error(
+          targetBrowser
+            ? `Target browser "${targetBrowser}" is not connected. Online: ${online || "none"}`
+            : "No browser bridge socket is open."
+        );
+      }
+      targetSocket = entry.ws;
+      targetBrowserId = entry.browserId;
+    } else {
+      targetSocket = this.peerSocket;
+      if (!targetSocket || targetSocket.readyState !== WebSocket.OPEN) {
+        throw new Error("MCP Peer socket to Hub is not open.");
+      }
     }
 
     const requestId = crypto.randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRequests.delete(requestId);
-        reject(new Error(`Timed out after ${timeoutMs}ms waiting for Chrome action "${action}".`));
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for browser action "${action}".`));
       }, timeoutMs);
 
-      this.pendingRequests.set(requestId, { resolve, reject, timer });
+      this.pendingRequests.set(requestId, { resolve, reject, timer, browserId: targetBrowserId });
+
+      const msgType =
+        action === "__peer_status__"
+          ? "peer_status"
+          : action === "__list_browsers__"
+            ? "list_browsers"
+            : action === "__select_browser__"
+              ? "select_browser"
+              : "request";
 
       try {
         targetSocket.send(
           JSON.stringify({
-            type: action === "__peer_status__" ? "peer_status" : "request",
+            type: msgType,
             requestId,
             action,
-            params,
+            browser: targetBrowser,
+            params: cleanParams,
           })
         );
       } catch (err) {
@@ -748,29 +1097,34 @@ export class BridgeHubManager {
   }
 
   /**
-   * 查询完整连接状态（兼容 Hub 与 Peer 两种运行模式）
+   * 查询完整连接状态（兼容 Hub 与 Peer 两种运行模式及多浏览器列表）
+   * @param {string} [browser] 可选指定浏览器 ID/类型
    * @returns {Promise<Record<string, any>>} 状态对象
    */
-  async getFullStatus() {
+  async getFullStatus(browser) {
     if (this.mode === "hub") {
-      const connected = Boolean(
-        this.activeExtension && this.activeExtension.readyState === WebSocket.OPEN
-      );
-      if (!connected) {
+      const browsers = this.getConnectedBrowsersSummary();
+      const entry = this.resolveBrowserEntry(browser);
+      if (!entry) {
         return {
           mode: this.mode,
           connected: false,
           wsUrl: this.getWsUrl(),
-          hint: `Load the extension in chrome://extensions (Developer mode -> Load unpacked) and make sure it points to ${this.getWsUrl()}.`,
+          defaultBrowserId: this.defaultBrowserId,
+          browsers,
+          hint: `Load the unpacked extension in Chrome/Edge/Brave/Opera (extension/) or Firefox (dist/firefox-extension/) pointing to ${this.getWsUrl()}.`,
         };
       }
-      const status = await this.callExtension("status", {}, 5000);
+      const status = await this.callExtension("status", browser ? { browser } : {}, 5000);
       return {
         mode: this.mode,
         connected: true,
         wsUrl: this.getWsUrl(),
-        clientConnectedAt: this.clientConnectedAt,
-        lastHeartbeatAt: this.lastHeartbeatAt,
+        defaultBrowserId: this.defaultBrowserId,
+        activeBrowserId: entry.browserId,
+        browsers,
+        clientConnectedAt: entry.connectedAt,
+        lastHeartbeatAt: entry.lastHeartbeatAt,
         ...status,
       };
     }
@@ -782,10 +1136,12 @@ export class BridgeHubManager {
           mode: this.mode,
           connected: false,
           wsUrl: this.getWsUrl(),
-          hint: "Hub is running, waiting for the Chrome extension to connect.",
+          defaultBrowserId: peerStatus.defaultBrowserId || null,
+          browsers: peerStatus.browsers || [],
+          hint: "Hub is running, waiting for a browser extension to connect.",
         };
       }
-      const status = await this.callExtension("status", {}, 5000);
+      const status = await this.callExtension("status", browser ? { browser } : {}, 5000);
       return {
         mode: this.mode,
         connected: true,
@@ -799,6 +1155,7 @@ export class BridgeHubManager {
       mode: this.mode,
       connected: false,
       wsUrl: this.getWsUrl(),
+      browsers: [],
       lastNetworkError: this.lastNetworkError,
     };
   }

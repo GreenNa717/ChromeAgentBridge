@@ -522,15 +522,18 @@ namespace ChromeAgentBridgeTray
             }
             else if (status.ExtensionConnected)
             {
+                string browserSummary = status.BrowserCount > 1
+                    ? string.Format("{0} (共{1}个)", status.BrowserName, status.BrowserCount)
+                    : status.BrowserName;
                 if (status.Paused)
                 {
-                    _statusSummaryLabel.Text = string.Format("已暂停接管 · 端口 {0} · 标签页 {1}", _config.Port, status.TabCount);
+                    _statusSummaryLabel.Text = string.Format("已暂停接管 · {0} · 端口 {1} · 标签 {2}", browserSummary, _config.Port, status.TabCount);
                     _statusSummaryLabel.ForeColor = _palette.WarnColor;
                     _togglePauseBtn.Text = "恢复 AI 操控";
                 }
                 else
                 {
-                    _statusSummaryLabel.Text = string.Format("已连接 Chrome · 端口 {0} · 标签页 {1}", _config.Port, status.TabCount);
+                    _statusSummaryLabel.Text = string.Format("已连接 {0} · 端口 {1} · 标签 {2}", browserSummary, _config.Port, status.TabCount);
                     _statusSummaryLabel.ForeColor = _palette.OkColor;
                     _togglePauseBtn.Text = "暂停 AI 操控";
                 }

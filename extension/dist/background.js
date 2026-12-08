@@ -147,15 +147,17 @@ function getHudSnapshot() {
   };
 }
 async function syncExtensionBadge() {
+  const actionApi = chrome.action || chrome.browserAction;
+  if (!actionApi?.setBadgeText) return;
   if (runtimeState.paused) {
-    await chrome.action.setBadgeText({ text: "||" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
+    await actionApi.setBadgeText({ text: "||" });
+    await actionApi.setBadgeBackgroundColor?.({ color: "#d97706" });
   } else if (runtimeState.connected) {
-    await chrome.action.setBadgeText({ text: "ON" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#16a34a" });
+    await actionApi.setBadgeText({ text: "ON" });
+    await actionApi.setBadgeBackgroundColor?.({ color: "#16a34a" });
   } else {
-    await chrome.action.setBadgeText({ text: "OFF" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#64748b" });
+    await actionApi.setBadgeText({ text: "OFF" });
+    await actionApi.setBadgeBackgroundColor?.({ color: "#64748b" });
   }
 }
 async function broadcastHudToActiveTabs() {
@@ -328,6 +330,9 @@ function ensureNetworkBuffer(tabId) {
   }
   return buf;
 }
+function isDebuggerSupported() {
+  return Boolean(typeof chrome !== "undefined" && chrome.debugger && typeof chrome.debugger.attach === "function");
+}
 function cleanupTabDebuggerState(tabId) {
   clearIdleDetachTimer(tabId);
   attachedTabs.delete(tabId);
@@ -337,6 +342,7 @@ function cleanupTabDebuggerState(tabId) {
   pendingDialogs.delete(tabId);
 }
 function initDebuggerLifecycleListeners() {
+  if (!isDebuggerSupported()) return;
   chrome.debugger.onDetach.addListener((source) => {
     if (typeof source?.tabId === "number") {
       cleanupTabDebuggerState(source.tabId);
@@ -449,6 +455,11 @@ function getPendingDialog(tabId) {
   return pendingDialogs.get(tabId) || null;
 }
 async function ensureDebugger(tabId, enablePage = true) {
+  if (!isDebuggerSupported()) {
+    throw new Error(
+      "\u5F53\u524D\u6D4F\u89C8\u5668\u4E0D\u652F\u6301 chrome.debugger (CDP) \u534F\u8BAE\uFF0C\u8BE5\u80FD\u529B\u4EC5\u9002\u7528\u4E8E Chrome / Edge / Brave / Opera \u7B49 Chromium \u5185\u6838\u6D4F\u89C8\u5668\u3002"
+    );
+  }
   if (!attachedTabs.has(tabId)) {
     try {
       await chrome.debugger.attach({ tabId }, "1.3");
@@ -469,7 +480,7 @@ async function ensureDebugger(tabId, enablePage = true) {
   }
 }
 async function detachDebugger(tabId) {
-  if (!attachedTabs.has(tabId)) return false;
+  if (!isDebuggerSupported() || !attachedTabs.has(tabId)) return false;
   try {
     await chrome.debugger.detach({ tabId });
   } finally {
@@ -990,23 +1001,38 @@ async function handleEvaluateTool(tabId, frameId, params = {}) {
     };
   }
   const target = frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
-  const execResults = await chrome.scripting.executeScript({
-    target,
-    world: "MAIN",
-    args: [expr, awaitPromise],
-    func: async (code, shouldAwait) => {
-      try {
-        const fn = new Function(`return (${code});`);
-        let val = fn();
-        if (shouldAwait && val && typeof val.then === "function") {
-          val = await val;
-        }
-        return { ok: true, value: val === void 0 ? null : JSON.parse(JSON.stringify(val)) };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  const evalFunc = async (code, shouldAwait) => {
+    try {
+      const fn = new Function(`return (${code});`);
+      let val = fn();
+      if (shouldAwait && val && typeof val.then === "function") {
+        val = await val;
       }
+      return { ok: true, value: val === void 0 ? null : JSON.parse(JSON.stringify(val)) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-  });
+  };
+  let execResults;
+  try {
+    execResults = await chrome.scripting.executeScript({
+      target,
+      world: "MAIN",
+      args: [expr, awaitPromise],
+      func: evalFunc
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("world") || msg.includes("MAIN")) {
+      execResults = await chrome.scripting.executeScript({
+        target,
+        args: [expr, awaitPromise],
+        func: evalFunc
+      });
+    } else {
+      throw err;
+    }
+  }
   const first = execResults?.[0]?.result;
   if (!first) {
     throw new Error("Failed to evaluate expression in target page.");
@@ -1020,6 +1046,73 @@ async function handleEvaluateTool(tabId, frameId, params = {}) {
     trusted: false,
     value: first.value
   };
+}
+
+// extension/src/background/browser-info.js
+var INSTANCE_ID_KEY = "bridgeInstanceId";
+var cachedBrowserInfo = null;
+async function detectBrowserBrand() {
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+  const edgMatch = /\bEdg\/([\d.]+)/.exec(ua);
+  if (edgMatch) {
+    return { browser: "edge", browserName: "Microsoft Edge", version: edgMatch[1] };
+  }
+  const oprMatch = /\b(?:OPR|Opera)\/([\d.]+)/.exec(ua);
+  if (oprMatch) {
+    return { browser: "opera", browserName: "Opera", version: oprMatch[1] };
+  }
+  const vivaldiMatch = /\bVivaldi\/([\d.]+)/.exec(ua);
+  if (vivaldiMatch) {
+    return { browser: "vivaldi", browserName: "Vivaldi", version: vivaldiMatch[1] };
+  }
+  const ffMatch = /\bFirefox\/([\d.]+)/.exec(ua);
+  if (ffMatch || typeof browser !== "undefined" && !chrome?.debugger) {
+    return { browser: "firefox", browserName: "Mozilla Firefox", version: ffMatch?.[1] || "" };
+  }
+  try {
+    if (typeof navigator !== "undefined" && navigator.brave && typeof navigator.brave.isBrave === "function") {
+      const isBrave = await navigator.brave.isBrave();
+      if (isBrave) {
+        const chMatch = /\bChrome\/([\d.]+)/.exec(ua);
+        return { browser: "brave", browserName: "Brave", version: chMatch?.[1] || "" };
+      }
+    }
+  } catch {
+  }
+  const chromeMatch = /\bChrome\/([\d.]+)/.exec(ua);
+  if (chromeMatch) {
+    return { browser: "chrome", browserName: "Google Chrome", version: chromeMatch[1] };
+  }
+  return { browser: "chromium", browserName: "Chromium Browser", version: "" };
+}
+async function getOrCreateInstanceId() {
+  try {
+    const stored = await chrome.storage.local.get([INSTANCE_ID_KEY]);
+    if (typeof stored[INSTANCE_ID_KEY] === "string" && stored[INSTANCE_ID_KEY]) {
+      return stored[INSTANCE_ID_KEY];
+    }
+    const nextId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `inst_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    await chrome.storage.local.set({ [INSTANCE_ID_KEY]: nextId });
+    return nextId;
+  } catch {
+    return `inst_${Date.now()}`;
+  }
+}
+async function getBrowserProfile() {
+  if (cachedBrowserInfo) return cachedBrowserInfo;
+  const [brand, instanceId] = await Promise.all([detectBrowserBrand(), getOrCreateInstanceId()]);
+  const capabilities = {
+    debugger: Boolean(typeof chrome !== "undefined" && chrome.debugger?.attach),
+    tabGroups: Boolean(typeof chrome !== "undefined" && chrome.tabs?.group && chrome.tabGroups?.query),
+    scripting: Boolean(typeof chrome !== "undefined" && chrome.scripting?.executeScript),
+    webNavigation: Boolean(typeof chrome !== "undefined" && chrome.webNavigation?.getAllFrames)
+  };
+  cachedBrowserInfo = {
+    instanceId,
+    ...brand,
+    capabilities
+  };
+  return cachedBrowserInfo;
 }
 
 // extension/src/background/ws-client.js
@@ -1097,10 +1190,20 @@ var BridgeWsClient = class {
       this.ws = socket;
       socket.onopen = async () => {
         this.connecting = false;
+        const profile = await getBrowserProfile().catch(() => null);
+        if (profile && socket.readyState === WebSocket.OPEN) {
+          socket.send(
+            JSON.stringify({
+              type: "hello",
+              ...profile
+            })
+          );
+        }
         runtimeState.connected = true;
         if (!runtimeState.paused) {
           runtimeState.hudState = "idle";
-          runtimeState.hudMessage = "\u5DF2\u8FDE\u63A5\u672C\u5730 MCP \u670D\u52A1\uFF0C\u5F85\u547D";
+          const bName = profile?.browserName ? ` (${profile.browserName})` : "";
+          runtimeState.hudMessage = `\u5DF2\u8FDE\u63A5\u672C\u5730 MCP \u670D\u52A1${bName}\uFF0C\u5F85\u547D`;
         }
         await persistAndBroadcastState();
         this.heartbeatTimer = setInterval(() => {
@@ -1852,9 +1955,16 @@ function recordDomCompletionLog(action, params, result) {
 }
 async function handleAction(action, params) {
   if (action === "status") {
-    const tabs = await chrome.tabs.query({});
+    const [tabs, profile] = await Promise.all([
+      chrome.tabs.query({}),
+      getBrowserProfile().catch(() => null)
+    ]);
     const activeTab = tabs.find((t) => t.active) || null;
     return {
+      browser: profile?.browser || "unknown",
+      browserName: profile?.browserName || "Browser",
+      version: profile?.version || "",
+      capabilities: profile?.capabilities || {},
       paused: runtimeState.paused,
       hudVisible: runtimeState.hudVisible,
       hudDock: runtimeState.hudDock,

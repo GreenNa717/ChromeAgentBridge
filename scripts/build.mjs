@@ -85,6 +85,54 @@ async function buildJsBundles() {
 }
 
 /**
+ * 基于已编译的扩展产物生成 Firefox MV3 兼容包（`dist/firefox-extension/`）
+ * 自动适配 `background.html`、`browser_specific_settings.gecko` 并剔除 Firefox 不支持的 `debugger` / `tabGroups` 权限
+ */
+function buildFirefoxExtensionPackage() {
+  const srcExtDir = path.join(ROOT_DIR, "extension");
+  const outDir = path.join(ROOT_DIR, "dist", "firefox-extension");
+  const outDistDir = path.join(outDir, "dist");
+  fs.mkdirSync(outDistDir, { recursive: true });
+
+  for (const file of ["background.js", "content.js", "popup.js"]) {
+    fs.copyFileSync(path.join(srcExtDir, "dist", file), path.join(outDistDir, file));
+  }
+  for (const file of ["popup.html", "popup.css"]) {
+    fs.copyFileSync(path.join(srcExtDir, file), path.join(outDir, file));
+  }
+
+  fs.writeFileSync(
+    path.join(outDir, "background.html"),
+    '<!doctype html><html><head><meta charset="utf-8"></head><body><script type="module" src="dist/background.js"></script></body></html>\n',
+    "utf8"
+  );
+
+  const rawManifest = JSON.parse(fs.readFileSync(path.join(srcExtDir, "manifest.json"), "utf8"));
+  const ffPermissions = (rawManifest.permissions || []).filter(
+    (p) => p !== "debugger" && p !== "tabGroups"
+  );
+  const ffManifest = {
+    ...rawManifest,
+    permissions: ffPermissions,
+    background: {
+      page: "background.html",
+    },
+    browser_specific_settings: {
+      gecko: {
+        id: "chrome-agent-bridge@local",
+        strict_min_version: "112.0",
+      },
+    },
+  };
+  fs.writeFileSync(
+    path.join(outDir, "manifest.json"),
+    JSON.stringify(ffManifest, null, 2) + "\n",
+    "utf8"
+  );
+  console.log(`[build] Firefox 兼容扩展已生成: ${outDir}`);
+}
+
+/**
  * 查找 Windows 本机自带的 .NET Framework C# 编译器 `csc.exe`
  * @returns {string} 编译器绝对路径
  */
@@ -210,6 +258,7 @@ async function main() {
   const totalStart = performance.now();
   if (!exeOnly) {
     await buildJsBundles();
+    buildFirefoxExtensionPackage();
   }
   if (!jsOnly && process.platform === "win32") {
     buildTrayExe();

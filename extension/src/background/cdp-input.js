@@ -101,6 +101,14 @@ function ensureNetworkBuffer(tabId) {
 }
 
 /**
+ * 判断当前浏览器运行时是否支持 `chrome.debugger` CDP 协议（Firefox 等不支持）
+ * @returns {boolean} 是否支持
+ */
+export function isDebuggerSupported() {
+  return Boolean(typeof chrome !== "undefined" && chrome.debugger && typeof chrome.debugger.attach === "function");
+}
+
+/**
  * 清理指定标签页的全部调试器状态与监听缓冲
  * @param {number} tabId 标签页 ID
  */
@@ -114,9 +122,11 @@ function cleanupTabDebuggerState(tabId) {
 }
 
 /**
- * 注册调试器分离、事件监听与标签页关闭清理逻辑
+ * 注册调试器分离、事件监听与标签页关闭清理逻辑（若浏览器不支持 `chrome.debugger` 则安全跳过）
  */
 export function initDebuggerLifecycleListeners() {
+  if (!isDebuggerSupported()) return;
+
   chrome.debugger.onDetach.addListener((source) => {
     if (typeof source?.tabId === "number") {
       cleanupTabDebuggerState(source.tabId);
@@ -255,6 +265,11 @@ export function getPendingDialog(tabId) {
  * @returns {Promise<void>}
  */
 export async function ensureDebugger(tabId, enablePage = true) {
+  if (!isDebuggerSupported()) {
+    throw new Error(
+      "当前浏览器不支持 chrome.debugger (CDP) 协议，该能力仅适用于 Chrome / Edge / Brave / Opera 等 Chromium 内核浏览器。"
+    );
+  }
   if (!attachedTabs.has(tabId)) {
     try {
       await chrome.debugger.attach({ tabId }, "1.3");
@@ -290,7 +305,7 @@ export function isDebuggerAttached(tabId) {
  * @returns {Promise<boolean>} 是否执行了分离操作
  */
 export async function detachDebugger(tabId) {
-  if (!attachedTabs.has(tabId)) return false;
+  if (!isDebuggerSupported() || !attachedTabs.has(tabId)) return false;
   try {
     await chrome.debugger.detach({ tabId });
   } finally {
@@ -983,23 +998,39 @@ export async function handleEvaluateTool(tabId, frameId, params = {}) {
   }
 
   const target = frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
-  const execResults = await chrome.scripting.executeScript({
-    target,
-    world: "MAIN",
-    args: [expr, awaitPromise],
-    func: async (code, shouldAwait) => {
-      try {
-        const fn = new Function(`return (${code});`);
-        let val = fn();
-        if (shouldAwait && val && typeof val.then === "function") {
-          val = await val;
-        }
-        return { ok: true, value: val === undefined ? null : JSON.parse(JSON.stringify(val)) };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  const evalFunc = async (code, shouldAwait) => {
+    try {
+      const fn = new Function(`return (${code});`);
+      let val = fn();
+      if (shouldAwait && val && typeof val.then === "function") {
+        val = await val;
       }
-    },
-  });
+      return { ok: true, value: val === undefined ? null : JSON.parse(JSON.stringify(val)) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  let execResults;
+  try {
+    execResults = await chrome.scripting.executeScript({
+      target,
+      world: "MAIN",
+      args: [expr, awaitPromise],
+      func: evalFunc,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("world") || msg.includes("MAIN")) {
+      execResults = await chrome.scripting.executeScript({
+        target,
+        args: [expr, awaitPromise],
+        func: evalFunc,
+      });
+    } else {
+      throw err;
+    }
+  }
 
   const first = execResults?.[0]?.result;
   if (!first) {

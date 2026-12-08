@@ -29,6 +29,10 @@ namespace ChromeAgentBridgeTray
         public int TabCount { get; set; }
         /// <summary>当前活跃标签页标题</summary>
         public string ActiveTabTitle { get; set; }
+        /// <summary>当前默认目标浏览器名称（如 Google Chrome / Microsoft Edge）</summary>
+        public string BrowserName { get; set; }
+        /// <summary>当前在线的浏览器实例总数</summary>
+        public int BrowserCount { get; set; }
     }
 
     /// <summary>
@@ -281,6 +285,8 @@ namespace ChromeAgentBridgeTray
                 Paused = false,
                 TabCount = 0,
                 ActiveTabTitle = string.Empty,
+                BrowserName = "浏览器",
+                BrowserCount = 0,
             };
 
             try
@@ -334,6 +340,19 @@ namespace ChromeAgentBridgeTray
                             {
                                 status.ActiveTabTitle = titleObj.ToString();
                             }
+                        }
+                        if (map.TryGetValue("browserName", out val) && val != null)
+                        {
+                            string bn = val.ToString().Trim();
+                            if (!string.IsNullOrEmpty(bn)) status.BrowserName = bn;
+                        }
+                        if (map.TryGetValue("browsers", out val) && val is System.Collections.ICollection)
+                        {
+                            status.BrowserCount = ((System.Collections.ICollection)val).Count;
+                        }
+                        else if (status.ExtensionConnected)
+                        {
+                            status.BrowserCount = 1;
                         }
                     }
                 }

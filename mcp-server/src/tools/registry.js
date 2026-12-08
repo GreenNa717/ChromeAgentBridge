@@ -3,6 +3,14 @@
  * 提供统一的文本/错误打包工具和扩展式工具组挂载器，方便未来按模块增删工具。
  */
 
+import { z } from "zod";
+
+/** 通用可选目标浏览器参数定义（支持按 browserId 或类型路由到 Edge/Chrome/Brave/Firefox） */
+export const browserSchemaField = z
+  .string()
+  .optional()
+  .describe("Optional target browser ID or type from chrome_list_browsers (e.g. 'chrome', 'edge', 'firefox')");
+
 /**
  * 将任意返回数据包装为标准 MCP 文本内容块
  * @param {any} data 响应数据（字符串或可序列化对象）

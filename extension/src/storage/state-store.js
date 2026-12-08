@@ -271,15 +271,17 @@ export function getHudSnapshot() {
  * @returns {Promise<void>}
  */
 export async function syncExtensionBadge() {
+  const actionApi = chrome.action || chrome.browserAction;
+  if (!actionApi?.setBadgeText) return;
   if (runtimeState.paused) {
-    await chrome.action.setBadgeText({ text: "||" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
+    await actionApi.setBadgeText({ text: "||" });
+    await actionApi.setBadgeBackgroundColor?.({ color: "#d97706" });
   } else if (runtimeState.connected) {
-    await chrome.action.setBadgeText({ text: "ON" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#16a34a" });
+    await actionApi.setBadgeText({ text: "ON" });
+    await actionApi.setBadgeBackgroundColor?.({ color: "#16a34a" });
   } else {
-    await chrome.action.setBadgeText({ text: "OFF" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#64748b" });
+    await actionApi.setBadgeText({ text: "OFF" });
+    await actionApi.setBadgeBackgroundColor?.({ color: "#64748b" });
   }
 }
 

@@ -40,6 +40,7 @@ import {
   handleNetworkTool,
   handleEvaluateTool,
 } from "./cdp-input.js";
+import { getBrowserProfile } from "./browser-info.js";
 import { captureTabScreenshot } from "./screenshot.js";
 
 /** 可直接下沉到内容脚本执行的纯 DOM 动作集合 */
@@ -684,9 +685,16 @@ function recordDomCompletionLog(action, params, result) {
  */
 export async function handleAction(action, params) {
   if (action === "status") {
-    const tabs = await chrome.tabs.query({});
+    const [tabs, profile] = await Promise.all([
+      chrome.tabs.query({}),
+      getBrowserProfile().catch(() => null),
+    ]);
     const activeTab = tabs.find((t) => t.active) || null;
     return {
+      browser: profile?.browser || "unknown",
+      browserName: profile?.browserName || "Browser",
+      version: profile?.version || "",
+      capabilities: profile?.capabilities || {},
       paused: runtimeState.paused,
       hudVisible: runtimeState.hudVisible,
       hudDock: runtimeState.hudDock,

@@ -10,6 +10,7 @@ import {
   pushActionLog,
   persistAndBroadcastState,
 } from "../storage/state-store.js";
+import { getBrowserProfile } from "./browser-info.js";
 
 /** 心跳周期（毫秒） */
 const HEARTBEAT_MS = 20000;
@@ -106,10 +107,20 @@ export class BridgeWsClient {
 
       socket.onopen = async () => {
         this.connecting = false;
+        const profile = await getBrowserProfile().catch(() => null);
+        if (profile && socket.readyState === WebSocket.OPEN) {
+          socket.send(
+            JSON.stringify({
+              type: "hello",
+              ...profile,
+            })
+          );
+        }
         runtimeState.connected = true;
         if (!runtimeState.paused) {
           runtimeState.hudState = "idle";
-          runtimeState.hudMessage = "已连接本地 MCP 服务，待命";
+          const bName = profile?.browserName ? ` (${profile.browserName})` : "";
+          runtimeState.hudMessage = `已连接本地 MCP 服务${bName}，待命`;
         }
         await persistAndBroadcastState();
 

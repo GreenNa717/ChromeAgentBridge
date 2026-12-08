@@ -302,7 +302,10 @@ namespace ChromeAgentBridgeTray
                 else if (nextState == 2)
                 {
                     _notifyIcon.Icon = _iconConnected;
-                    _notifyIcon.Text = "ChromeAgentBridge（已连接 Chrome）";
+                    string text = status.BrowserCount > 1
+                        ? string.Format("ChromeAgentBridge（已连接 {0} 等 {1} 个浏览器）", status.BrowserName, status.BrowserCount)
+                        : string.Format("ChromeAgentBridge（已连接 {0}）", status.BrowserName);
+                    _notifyIcon.Text = text.Length > 63 ? text.Substring(0, 63) : text;
                 }
                 else if (nextState == 1)
                 {

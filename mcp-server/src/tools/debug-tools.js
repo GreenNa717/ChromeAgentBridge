@@ -4,7 +4,7 @@
  */
 
 import { z } from "zod";
-import { withToolErrorHandling } from "./registry.js";
+import { browserSchemaField, withToolErrorHandling } from "./registry.js";
 
 /**
  * 注册页面运行态观测（Console/Network）与脚本求值工具
@@ -30,22 +30,24 @@ export function registerDebugTools(server, hub) {
         .max(200)
         .optional()
         .describe("Maximum number of latest log entries to return (default 50)"),
-      tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
+      tabId: z.number().int().optional().describe("Optional tab ID; defaults to active/last controlled tab"),
+      browser: browserSchemaField,
     },
-    ({ action, level, limit, tabId }) =>
+    ({ action, level, limit, tabId, browser }) =>
       withToolErrorHandling(() =>
         hub.callExtension("console", {
           action,
           level: level ?? "all",
           limit: limit ?? 50,
           tabId,
+          browser,
         })
       )
   );
 
   server.tool(
     "chrome_network",
-    "Capture or inspect HTTP/XHR/Fetch network requests and status codes for a Chrome tab via chrome.debugger.",
+    "Capture or inspect HTTP/XHR/Fetch network requests and status codes for a Chrome/Chromium tab via chrome.debugger.",
     {
       action: z
         .enum(["enable", "read", "clear", "disable"])
@@ -59,9 +61,10 @@ export function registerDebugTools(server, hub) {
         .max(200)
         .optional()
         .describe("Maximum number of latest requests to return (default 50)"),
-      tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
+      tabId: z.number().int().optional().describe("Optional tab ID; defaults to active/last controlled tab"),
+      browser: browserSchemaField,
     },
-    ({ action, urlIncludes, failedOnly, limit, tabId }) =>
+    ({ action, urlIncludes, failedOnly, limit, tabId, browser }) =>
       withToolErrorHandling(() =>
         hub.callExtension("network", {
           action,
@@ -69,6 +72,7 @@ export function registerDebugTools(server, hub) {
           failedOnly: failedOnly ?? false,
           limit: limit ?? 50,
           tabId,
+          browser,
         })
       )
   );
@@ -81,9 +85,10 @@ export function registerDebugTools(server, hub) {
       frameId: z.number().int().optional().describe("Optional iframe frameId"),
       awaitPromise: z.boolean().optional().describe("Await returned Promise if expression evaluates to a Promise (default true)"),
       trusted: z.boolean().optional().describe("Use CDP Runtime.evaluate instead of chrome.scripting.executeScript (default false)"),
-      tabId: z.number().int().optional().describe("Optional Chrome tab ID; defaults to active/last controlled tab"),
+      tabId: z.number().int().optional().describe("Optional tab ID; defaults to active/last controlled tab"),
+      browser: browserSchemaField,
     },
-    ({ expression, frameId, awaitPromise, trusted, tabId }) =>
+    ({ expression, frameId, awaitPromise, trusted, tabId, browser }) =>
       withToolErrorHandling(() =>
         hub.callExtension("evaluate", {
           expression,
@@ -91,6 +96,7 @@ export function registerDebugTools(server, hub) {
           awaitPromise: awaitPromise ?? true,
           trusted: trusted ?? false,
           tabId,
+          browser,
         })
       )
   );

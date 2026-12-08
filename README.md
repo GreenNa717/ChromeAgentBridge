@@ -1,9 +1,10 @@
 # ChromeAgentBridge
 
-通过 **本地 WebSocket MCP 后端 (`mcp-server/`)**、**Chrome Manifest V3 扩展 (`extension/`)** 与 **轻量级 Windows 托盘程序 (`desktop-tray/` → `dist/ChromeAgentBridge.exe`)** 直连你的日常桌面 Chrome：
+通过 **本地 WebSocket MCP 后端 (`mcp-server/`)**、**通用浏览器扩展 (`extension/` 与 `dist/firefox-extension/`)** 与 **轻量级 Windows 托盘程序 (`desktop-tray/` → `dist/ChromeAgentBridge.exe`)** 直连你的日常桌面浏览器（**Chrome / Microsoft Edge / Brave / Opera / Vivaldi / Firefox**）：
 
-- **零侵入直连日常浏览器**：无需开启 `chrome://inspect/#remote-debugging`，直接复用日常 Chrome 的全部登录态与 Cookie，不抢占宿主桌面鼠标键盘焦点。
-- **Hub / Peer 多会话中继与来源校验**：多路 MCP 会话自动通过 `127.0.0.1:18923` 复用同一扩展通道；Hub 退出后 Peer 自动竞选接管，且对 WebSocket 与 HTTP `/control` 实施 `Origin` 校验，防止恶意网页劫持。
+- **多浏览器并发直连**：同一端口（`127.0.0.1:18923`）支持多个浏览器同时在线、互不挤下线；可通过 `chrome_list_browsers` / `chrome_select_browser` 切换默认目标，或在任意工具传 `browser: "edge"` / `"chrome"` / `"firefox"` 跨浏览器直达。
+- **零侵入直连日常浏览器**：无需开启 `chrome://inspect/#remote-debugging`，直接复用日常浏览器的全部登录态与 Cookie，不抢占宿主桌面鼠标键盘焦点。
+- **Hub / Peer 多会话中继与来源校验**：多路 MCP 会话自动复用本地 Hub；Hub 退出后 Peer 自动竞选接管，且对 WebSocket 与 HTTP `/control` 实施多扩展协议 `Origin` 校验（`chrome-extension://`、`moz-extension://`、`extension://`），防止恶意网页劫持。
 - **跨 iframe 与 Shadow DOM 穿透**：自动并发采集顶层与多层嵌套 iframe（`f<frameId>_e1`）及开放 Shadow DOM（支持 `host >>> inner` 语法）内的交互元素与滚动容器。
 - **页面内简洁可视化与多重安全护栏**：提供虚拟光标、实线定位框、可自定义主题与强调色的停靠状态栏（HUD），支持受保护域名、高风险操作自动暂停确认、**标签页白名单隔离与 `ChromeBridge` 分组标识**，以及一键人工接管。
 - **Windows 搜索与托盘守护**：构建生成的 `dist/ChromeAgentBridge.exe` 自动注册到 Windows 开始菜单（可在 Windows 搜索直接搜到 `ChromeAgentBridge`），支持后台守护、异步状态刷新、开机静默自启、关闭隐藏到托盘及完全退出。
@@ -18,9 +19,9 @@ ChromeAgentBridge/
 │     ├─ index.js           # MCP Stdio / --daemon 纯守护引导
 │     ├─ config/constants.js
 │     ├─ bridge/ws-hub.js   # Hub/Peer 状态机、Origin 校验与本地 HTTP 接口
-│     └─ tools/             # 模块化 MCP 工具集（共 31 个工具）
+│     └─ tools/             # 模块化 MCP 工具集（共 33 个工具）
 │        ├─ registry.js
-│        ├─ status-tools.js # 状态、调试器、HUD、弹窗与扩展重载
+│        ├─ status-tools.js # 多浏览器路由、状态、调试器、HUD、弹窗与扩展重载
 │        ├─ tab-tools.js    # 标签页生命周期与历史导航
 │        ├─ inspect-tools.js# 快照、文本读取与局部/整页截图
 │        ├─ action-tools.js # 点击、悬停、拖拽、填表、上传、等待与批处理
@@ -37,11 +38,15 @@ ChromeAgentBridge/
 └─ scripts/build.mjs        # 一键并行编译 JS、打包 .exe、注册快捷方式并触发扩展重载
 ```
 
-## MCP 工具列表（共 31 个）
+## MCP 工具列表（共 33 个）
 
-### 状态与控制（`status-tools.js`）
+> 所有操控与查询工具均支持可选 `browser` 参数（如 `"chrome"`、`"edge"`、`"firefox"` 或精确 `browserId`），未传时默认路由到当前默认浏览器。
+
+### 多浏览器与状态控制（`status-tools.js`）
 | 工具名 | 说明 |
 | --- | --- |
+| `chrome_list_browsers` | 列出当前所有在线的桌面浏览器实例、能力矩阵（`debugger`/`tabGroups`）与默认选择 |
+| `chrome_select_browser` | 切换默认控制的目标浏览器（如 `edge`、`chrome`、`firefox`） |
 | `chrome_status` | 查询扩展连接状态、暂停状态、HUD 配置与调试器挂载情况 |
 | `chrome_set_status` | 更新页内 HUD 状态与提示文案，可选高亮目标元素 |
 | `chrome_dialog` | 查询或处理原生 JS 弹窗（`alert` / `confirm` / `prompt` / `beforeunload`） |
@@ -98,8 +103,11 @@ ChromeAgentBridge/
    ```
    > 若本地仅修改 JS 或仅修改 C# 托盘代码，可分别执行 `npm run build:js` 或 `npm run build:exe`。
 
-2. **加载 Chrome 扩展**：
-   - Chrome 打开 `chrome://extensions/` → 开启 **开发者模式** → **加载已解压的扩展程序**，选择 `extension/` 目录。
+2. **加载浏览器扩展（按内核二选一或同时加载）**：
+   - **Chromium 系浏览器（Chrome / Microsoft Edge / Brave / Opera / Vivaldi 等）**：
+     打开 `chrome://extensions/`（Edge 为 `edge://extensions/`、Brave 为 `brave://extensions/`）→ 开启 **开发者模式** → **加载已解压的扩展程序**，选择 `extension/` 目录。
+   - **Mozilla Firefox（112+）**：
+     打开 `about:debugging#/runtime/this-firefox` → **临时载入附加组件**，选择构建生成的 `dist/firefox-extension/manifest.json`（注：Firefox 原生不提供 `chrome.debugger` 接口，普通 DOM 交互、截图与 JS 求值完全可用，CDP 专属功能如 `trusted: true`、无选框文件直传、`console`/`network` 监听与 `fullPage` 长截图仅在 Chromium 系浏览器可用）。
    - 后续修改代码后运行 `npm run build`，脚本会自动通知在线扩展热重载并刷新当前受控标签页。
 
 3. **启动托盘或连接 MCP**：
