@@ -1,6 +1,5 @@
 /*
- * ChromeAgentBridge 扩展弹窗统一样式表
- * 设计原则：统一样式变量、充足留白、文本居中对齐、无花哨特效、支持深浅主题与强调色自定义。
+ * ChromeAgentBridge 扩展弹窗统一样式表（极简留白居中去特效风格）
  */
 
 :root {
@@ -17,7 +16,7 @@
   --radius: 8px;
   --space-sm: 8px;
   --space-md: 12px;
-  --space-lg: 16px;
+  --space-lg: 14px;
 }
 
 body[data-theme="light"] {
@@ -51,8 +50,8 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: var(--space-sm) var(--space-md);
+  gap: 4px;
+  padding: 10px var(--space-md);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -81,25 +80,51 @@ body {
   background: #64748b;
   flex-shrink: 0;
 }
-
-.dot.on {
-  background: var(--ok);
-}
-
-.dot.paused {
-  background: var(--warn);
-}
+.dot.on { background: var(--ok); }
+.dot.paused { background: var(--warn); }
 
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: var(--space-md) 14px;
+  padding: var(--space-md);
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: var(--space-sm);
 }
+
+.discovery-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-sm);
+}
+
+.pill {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  text-align: center;
+}
+
+.pill-k {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.pill-v {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pill-v.ok { color: var(--ok); }
+.pill-v.warn { color: var(--warn); }
 
 .label {
   font-size: 11px;
@@ -111,10 +136,10 @@ body {
 .status-text {
   color: var(--text);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.45;
   text-align: center;
   word-break: break-word;
-  padding: 4px 0;
+  padding: 2px 0;
 }
 
 .row {
@@ -137,7 +162,7 @@ input[type="password"] {
   border: 1px solid var(--border);
   color: var(--text);
   border-radius: 6px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   font-size: 12px;
   text-align: center;
   outline: none;
@@ -149,8 +174,8 @@ input[type="password"]:focus {
 }
 
 input[type="color"] {
-  width: 36px;
-  height: 30px;
+  width: 34px;
+  height: 28px;
   padding: 2px;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -174,8 +199,13 @@ button {
   line-height: 1.2;
 }
 
-button:hover {
+button:hover:not(:disabled) {
   background: var(--surface-hover);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 button.primary {
@@ -200,6 +230,56 @@ button.active-choice {
   color: var(--accent-text);
 }
 
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: var(--space-sm);
+}
+
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-sm);
+}
+
+.update-actions button {
+  flex: 1;
+  min-width: 90px;
+}
+
+.advanced-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.advanced-panel summary {
+  cursor: pointer;
+  padding: 9px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+  user-select: none;
+  list-style: none;
+}
+
+.advanced-panel summary:hover {
+  color: var(--text);
+}
+
+.advanced-body {
+  padding: 0 var(--space-sm) var(--space-sm);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.advanced-body .card {
+  background: var(--bg);
+}
+
 .dock-group {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -217,7 +297,6 @@ button.active-choice {
   align-items: center;
   justify-content: center;
   gap: var(--space-sm);
-  padding-top: 2px;
 }
 
 .accent-swatch {
@@ -230,23 +309,6 @@ button.active-choice {
 
 .accent-swatch.active {
   border-color: var(--text);
-}
-
-.grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: var(--space-sm);
-}
-
-.update-actions {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-sm);
-}
-
-.update-actions button {
-  flex: 1;
 }
 
 [hidden] {

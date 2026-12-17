@@ -40,6 +40,8 @@ export class HudOverlayController {
     /** 绑定的存储变更与可见性回调引用（供销毁清理使用） */
     this.onStorageChanged = null;
     this.onVisibilityChange = null;
+    this.domGuardObserver = null;
+    this.domGuardTimer = null;
 
     this.host = document.createElement("div");
     this.host.id = "cab-bridge-host";
@@ -115,6 +117,23 @@ export class HudOverlayController {
     this.mountHost();
     this.restoreCursorPosition();
     this.bindUiEvents();
+    this.startDomGuard();
+  }
+
+  /**
+   * 监听根元素子节点变更，防止 SPA 水合渲染冲掉 HUD 宿主或占位样式
+   */
+  startDomGuard() {
+    if (typeof MutationObserver === "undefined" || !document.documentElement) return;
+    this.domGuardObserver = new MutationObserver(() => {
+      if (this.host.isConnected && this.pageOffsetStyle.isConnected) return;
+      if (this.domGuardTimer) return;
+      this.domGuardTimer = setTimeout(() => {
+        this.domGuardTimer = null;
+        this.mountHost();
+      }, 60);
+    });
+    this.domGuardObserver.observe(document.documentElement, { childList: true });
   }
 
   /**
@@ -157,6 +176,14 @@ export class HudOverlayController {
     if (this.highlightTimer) {
       clearTimeout(this.highlightTimer);
       this.highlightTimer = null;
+    }
+    if (this.domGuardTimer) {
+      clearTimeout(this.domGuardTimer);
+      this.domGuardTimer = null;
+    }
+    if (this.domGuardObserver) {
+      this.domGuardObserver.disconnect();
+      this.domGuardObserver = null;
     }
     if (this.onStorageChanged) {
       try {
@@ -219,37 +246,57 @@ export class HudOverlayController {
     });
 
     this.onStorageChanged = (changes, area) => {
-      if (area !== "local") return;
-      if (!this.lastHudState) {
-        this.safeSendMessage({ type: "hud_get_state" }, (state) => this.renderState(state));
-        return;
-      }
-      const keys = [
-        "connected",
-        "paused",
-        "hudVisible",
-        "hudDock",
-        "hudTheme",
-        "hudAccent",
-        "hudState",
-        "hudMessage",
-        "actionLog",
-      ];
-      let dirty = false;
-      const next = { ...this.lastHudState };
-      for (const k of keys) {
-        if (changes[k] && "newValue" in changes[k]) {
-          next[k] = changes[k].newValue;
-          dirty = true;
+      try {
+        if (!chrome.runtime?.id) {
+          this.destroy();
+          return;
         }
+        if (area !== "local") return;
+        if (!this.lastHudState) {
+          this.safeSendMessage({ type: "hud_get_state" }, (state) => this.renderState(state));
+          return;
+        }
+        const keys = [
+          "connected",
+          "paused",
+          "hudVisible",
+          "hudDock",
+          "hudTheme",
+          "hudAccent",
+          "hudState",
+          "hudMessage",
+          "actionLog",
+        ];
+        let dirty = false;
+        const next = { ...this.lastHudState };
+        for (const k of keys) {
+          if (changes[k] && "newValue" in changes[k]) {
+            next[k] = changes[k].newValue;
+            dirty = true;
+          }
+        }
+        if (dirty) this.renderState(next);
+      } catch {
+        this.destroy();
       }
-      if (dirty) this.renderState(next);
     };
-    chrome.storage.onChanged.addListener(this.onStorageChanged);
+    try {
+      chrome.storage.onChanged.addListener(this.onStorageChanged);
+    } catch {
+      this.onStorageChanged = null;
+    }
 
     this.onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        this.safeSendMessage({ type: "hud_get_state" }, (state) => this.renderState(state));
+      try {
+        if (!chrome.runtime?.id) {
+          this.destroy();
+          return;
+        }
+        if (document.visibilityState === "visible") {
+          this.safeSendMessage({ type: "hud_get_state" }, (state) => this.renderState(state));
+        }
+      } catch {
+        this.destroy();
       }
     };
     document.addEventListener("visibilitychange", this.onVisibilityChange);

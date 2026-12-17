@@ -1,14 +1,46 @@
 # ChromeAgentBridge
 
+## Windows 客户端快速接入
+
+1. Windows 搜索 **ChromeAgentBridge** 打开客户端。使用免安装包时，先把 `dist/ChromeAgentBridge-win-x64.zip` 完整解压到固定目录，再双击其中的 `ChromeAgentBridge.exe`。内含 Node 运行时和扩展，不能只移动 EXE。
+2. 左侧默认 **Microsoft Edge**，右侧勾选要使用的 Agent，点 **一键部署**。如果扩展尚未连接，客户端按勾选项打开扩展管理页并复制路径。第一次使用 Edge 时，在 `edge://extensions/` 开启 **开发人员模式 → 加载解压缩的扩展**，在选择目录时粘贴路径。后续启动会自动配对，无需重复加载。[Edge 本地扩展安装说明](https://learn.microsoft.com/microsoft-edge/extensions/getting-started/extension-sideloading)
+3. 看到「扩展已连接」后，在 Agent 里重新加载 MCP 或重启该 Agent，按提示允许使用工具。试着输入：**列出在线浏览器，然后列出 Edge 的标签页。** 工具名仍是 `chrome_list_browsers` / `chrome_list_tabs`，不需要另一套 Edge 工具。
+4. 想让不同 Agent 连接不同浏览器，分批选择并部署即可。指定 Edge 的会话不会因 Edge 离线而改投 Chrome。可用单次 `browser` 参数临时改目标，或用 `chrome_select_browser` 切换本次会话。选「自动选择」则保留原有自动路由。
+
+**接入范围**：支持本机运行的 MCP stdio 客户端。预设 Codex、Claude Code、Claude Desktop、Cursor、VS Code、Gemini CLI、Antigravity、OpenCode、Windsurf 的用户级配置。默认只检测配置文件或目录，不代表 Agent 已启动；「已配置」表示文件已写入，不代表 Agent 已授权。不同配置档或其它工具可在「其他 Agent」复制通用 JSON、TOML、VS Code、OpenCode 配置或 PowerShell 命令。只支持远程 HTTP 的云端 Agent 不能直接连接此本机服务。
+
+**配置和撤销**：只改勾选项目下的 `chrome-agent-bridge` 项，已有文件先在同目录备份为 `*.cab-*.bak`，不会把浏览器密钥写入 Agent 配置。文件路径可悬停查看；同名冲突、格式损坏时跳过该项并显示原因。点击「移除接入」仅移除当前安装管理的条目。迁移目录前先移除，再从新位置部署。关闭窗口会隐藏到托盘；「退出」停止客户端托管的服务，不会关闭浏览器和独立运行的 Agent。
+
+### 命令行接入
+
+以下命令在构建后的项目根目录执行。免安装包中可将 `node` 替换为 `.\runtime\node.exe`。
+
+```powershell
+node mcp-server/dist/deploy.js --list
+node mcp-server/dist/deploy.js --copy json --browser=edge
+node mcp-server/dist/deploy.js --apply codex,cursor --browser=edge
+node mcp-server/dist/deploy.js --remove codex,cursor
+
+# 不支持 MCP 但能运行命令的 Agent：复用本地同一组工具，标准输出为 JSON。
+node mcp-server/index.js --tools
+node mcp-server/index.js --browser=edge --call chrome_list_tabs
+'{"browser":"edge"}' | node mcp-server/index.js --call chrome_status -
+```
+
+首次调用前建议让客户端在托盘运行。单次命令不保留会话选择，可指定 `--browser=edge-2` 等精确实例 ID；`--daemon` 是守护模式，不是给 MCP 客户端填写的参数。
+
+## 功能概览
+
 通过 **本地 WebSocket MCP 后端 (`mcp-server/`)**、**通用浏览器扩展 (`extension/` 与 `dist/firefox-extension/`)** 与 **轻量级 Windows 托盘程序 (`desktop-tray/` → `dist/ChromeAgentBridge.exe`)** 直连你的日常桌面浏览器（**Chrome / Microsoft Edge / Brave / Opera / Vivaldi / Firefox**）：
 
 - **多浏览器并发直连**：同一端口（`127.0.0.1:18923`）支持多个浏览器同时在线、互不挤下线；可通过 `chrome_list_browsers` / `chrome_select_browser` 切换默认目标，或在任意工具传 `browser: "edge"` / `"chrome"` / `"firefox"` 跨浏览器直达。
 - **零侵入直连日常浏览器**：无需开启 `chrome://inspect/#remote-debugging`，直接复用日常浏览器的全部登录态与 Cookie，不抢占宿主桌面鼠标键盘焦点。
-- **Hub / Peer 多会话隔离与本地鉴权**：多路 MCP 会话携带独立 `sessionId` 复用本地 Hub，各会话私有的默认浏览器选择互不串扰；本地 HTTP 与 WebSocket 服务强制校验回环 `Host`（防 DNS Rebinding）与扩展协议 `Origin`，严禁 URL Query 传参，浏览器扩展通过首帧 `auth` 完成与 `%LOCALAPPDATA%\ChromeAgentBridge\bridge-token` 的常时比对（构建产物绝不内嵌明文密钥）。
+- **零配置自动发现与 Native Messaging 无感鉴权**：扩展启动后自动通过浏览器原生的 `Native Messaging`（`com.chrome_agent_bridge.host`）从本机用户目录自动获取端口与高熵鉴权密钥（无需手动复制粘贴 Token，也不把明文密钥写入任何编译产物），并持续自动探测本地 MCP / 桌面服务状态，上线即连、断线自愈。
+- **全自动检测与平滑自更新（MCP + 扩展 + 托盘）**：桌面守护、MCP Hub 与浏览器扩展联动支持后台自动检测 GitHub 新版本并全自动拉取重建（`git pull --ff-only` + 智能按需编译）；更新完成后自动向在线扩展下发温和重载并主动重注已开标签页 HUD（无需强刷用户网页），独立 `--daemon` 后端更新后自动自举接替重启。
 - **跨 iframe 与 Shadow DOM 穿透**：自动并发采集顶层与多层嵌套 iframe（`f<frameId>_e1`）及开放 Shadow DOM（支持 `host >>> inner` 语法）内的交互元素与滚动容器。
 - **页面内简洁可视化与多重安全护栏**：提供虚拟光标、实线定位框、可自定义主题与强调色的停靠状态栏（HUD），支持精确域名边界保护、高风险操作（中文短语 + 英文词边界与 `evaluate` 高危 API 模式）暂停确认、**按拦截类别隔离的临时放行**、**标签页白名单隔离与 `ChromeBridge` 分组标识**，以及一键人工接管。
 - **Windows 搜索与托盘守护**：构建生成的 `dist/ChromeAgentBridge.exe` 自动注册到 Windows 开始菜单（可在 Windows 搜索直接搜到 `ChromeAgentBridge`），支持后台守护、异步状态刷新、开机静默自启、关闭隐藏到托盘及完全退出。
-- **GitHub 自动更新检测与确认提示**：Windows 托盘启动与扩展弹窗打开时自动对比本地版本/提交与 GitHub 最新分支状态；发现新版本时展示提示并询问用户是否立即更新，确认后自动执行 `git pull --ff-only` 与全量重构建（无未提交修改保护）。
+- **GitHub 自动更新检测与确认提示**：Windows 托盘启动与扩展弹窗打开时自动对比本地版本/提交与 GitHub 最新分支状态；默认开启全自动拉取重建与平滑重载（亦可一键切换为手动确认）。
 
 ## 目录结构
 
@@ -23,7 +55,8 @@ ChromeAgentBridge/
 │     │  ├─ auth.js           # 本机随机 Token 与 Origin 鉴权校验
 │     │  ├─ browser-registry.js # 多浏览器注册表与按会话隔离路由
 │     │  ├─ http-routes.js    # 本地 HTTP 状态、控制、关闭与更新路由
-│     │  ├─ ws-hub.js         # Hub/Peer 中继核心状态机
+│     │  ├─ native-host.js    # Native Messaging 原生宿主与 HKCU 自动注册
+│     │  ├─ ws-hub.js         # Hub/Peer 中继核心状态机与后台自更新循环
 │     │  └─ updater.js        # GitHub 版本比对与拉取重建（兼 CLI 复用）
 │     └─ tools/               # 模块化 MCP 工具集（共 34 个工具）
 │        ├─ registry.js
@@ -40,10 +73,11 @@ ChromeAgentBridge/
 │     ├─ background/          # cdp-core / cdp-actions / cdp-inspect / tab-guard / action-router
 │     ├─ content/             # hud / snapshot (单次 Shadow DOM 与无 innerText 提取) / dom-actions / dom-events / dom-drag
 │     └─ popup/               # 扩展弹窗控制界面
-├─ desktop-tray/              # 原生轻量 Windows 托盘程序 C# 源码（ProcessRunner / BridgeProcessManager / MainForm）
+├─ desktop-tray/              # Windows 客户端、浏览器引导与托盘（C# WinForms）
+├─ client/                    # Agent 适配器目录、独立配置读写与部署命令，编译到 mcp-server/dist/deploy.js
 ├─ shared/                    # 前后端共享工具（Semver 比对、回环 URL 校验与高风险关键词/代码模式规则）
 ├─ tests/                     # 基于 node:test 的自动化回归测试套（auth/hub/failover/guards/snapshot-dom/updater）
-└─ scripts/build.mjs          # 一键编译（需在首次克隆后运行以生成 dist/ 与本地 Token）
+└─ scripts/                   # 一键编译、客户端进程管理与带 Node 运行时的免安装打包
 ```
 
 ## MCP 工具列表（共 34 个）
@@ -115,15 +149,16 @@ ChromeAgentBridge/
    npm test
    npm run build
    ```
-   > 构建脚本会确保本机用户目录下已生成高熵鉴权 Token（绝不写入扩展源码或编译产物）；若后续仅修改 JS 或 C# 源码，可分别执行 `npm run build:js` 或 `npm run build:exe`。
+   > 完整构建会更新本项目运行中的客户端、开始菜单、现有快捷方式与已开启的自启动项，并刷新 Native Messaging 注册。使用 `npm run build:client` 可在同一次构建中额外打出免安装 ZIP。打包会读取本机 Node 许可，找不到时从官方仓库获取；离线可设置 `CAB_NODE_LICENSE` 为对应 Node 版本的 LICENSE 文件路径。`--no-reload` 可避免通知正在工作的扩展重载。
 
 2. **加载浏览器扩展并完成一次本地配对（按内核二选一或同时加载）**：
    - **Chromium 系浏览器（Chrome / Microsoft Edge / Brave / Opera / Vivaldi 等）**：
      打开 `chrome://extensions/`（Edge 为 `edge://extensions/`、Brave 为 `brave://extensions/`）→ 开启 **开发者模式** → **加载已解压的扩展程序**，选择 `extension/` 目录。
    - **Mozilla Firefox（112+）**：
      打开 `about:debugging#/runtime/this-firefox` → **临时载入附加组件**，选择构建生成的 `dist/firefox-extension/manifest.json`（注：Firefox 原生不提供 `chrome.debugger` 接口，普通 DOM 交互、截图与 JS 求值完全可用，CDP 专属功能如 `trusted: true`、无选框文件直传、`console`/`network` 监听与 `fullPage` 长截图仅在 Chromium 系浏览器可用）。
-   - **首次本地配对**：打开桌面托盘点击「**复制本机配对密钥 (Bridge Token)**」（或运行 `npm run token` 查看），粘贴到浏览器扩展弹窗底部的密钥输入框点击「**保存密钥**」即可永久存于 `chrome.storage.local`。
-   - 后续修改代码后运行 `npm run build`，脚本会自动通知在线扩展热重载并刷新当前受控标签页。
+   - **免密自动配对**：构建脚本与托盘启动时已自动将扩展固定 ID 写入当前用户 `HKCU` Native Messaging 注册表；加载扩展后即自动读取本机密钥与端口并连接，无需手动复制粘贴任何 Token。
+   - **极简状态与高级折叠**：弹窗首页仅保留本地服务/自动配对实时状态、核心开关与自动更新状态；外观主题、安全规则及手动地址/密钥兜底已收拢至「高级设置」折叠区。
+   - **状态栏自动恢复**：扩展启动或自动更新重载后，会自动向当前已打开网页温和重注 `content.js` 并守护宿主挂载，无需强刷网页即可直接显示页内状态栏（HUD）。
 
 3. **启动托盘或连接 MCP**：
    - 可直接在 Windows 搜索输入 `ChromeAgentBridge` 打开托盘程序守护本地服务，或由 Antigravity / IDE 通过 `node mcp-server/index.js` 自动启动。

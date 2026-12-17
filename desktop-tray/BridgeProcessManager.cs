@@ -22,7 +22,7 @@ namespace ChromeAgentBridgeTray
         public string Mode { get; set; }
         /// <summary>浏览器扩展是否已连接</summary>
         public bool ExtensionConnected { get; set; }
-        /// <summary>已连入的 Peer MCP 客户端数量</summary>
+        /// <summary>在线的 MCP 客户端数量，老版本只统计 Peer。</summary>
         public int PeerCount { get; set; }
         /// <summary>是否为当前托盘托管拉起的守护子进程</summary>
         public bool ManagedProcessRunning { get; set; }
@@ -36,6 +36,8 @@ namespace ChromeAgentBridgeTray
         public string BrowserName { get; set; }
         /// <summary>在线浏览器实例总数</summary>
         public int BrowserCount { get; set; }
+        /// <summary>在线实例的内核列表，用来单独判断所选 Edge 等目标是否就绪。</summary>
+        public readonly List<string> BrowserTypes = new List<string>();
     }
 
     /// <summary>
@@ -83,6 +85,10 @@ namespace ChromeAgentBridgeTray
 
         /// <summary>仓库根目录路径</summary>
         public string ProjectRoot { get { return _projectRoot; } }
+        /// <summary>给 Agent 和服务使用同一个 Node 运行时，避免 GUI 启动时 PATH 不完整。</summary>
+        public string NodeExecutable { get { return _nodeExe; } }
+        /// <summary>免安装包带有私有 Node，不依赖 PATH 和源码目录。</summary>
+        public bool Portable { get { return File.Exists(Path.Combine(_projectRoot, "runtime", "node.exe")); } }
         /// <summary>扩展目录路径</summary>
         public string ExtensionDir { get { return Path.Combine(_projectRoot, "extension"); } }
 
@@ -96,7 +102,7 @@ namespace ChromeAgentBridgeTray
             _projectRoot = ResolveProjectRoot(exePath);
             _serverEntry = Path.Combine(_projectRoot, "mcp-server", "index.js");
             _updaterEntry = Path.Combine(_projectRoot, "mcp-server", "src", "bridge", "updater.js");
-            _nodeExe = ProcessRunner.ResolveNodeExecutable(preferredNodePath);
+            _nodeExe = Portable ? Path.Combine(_projectRoot, "runtime", "node.exe") : ProcessRunner.ResolveNodeExecutable(preferredNodePath);
         }
 
         private static string ResolveProjectRoot(string exePath)
@@ -156,7 +162,33 @@ namespace ChromeAgentBridgeTray
                 WindowStyle = ProcessWindowStyle.Hidden,
             };
             psi.EnvironmentVariables["CHROME_BRIDGE_PORT"] = port.ToString();
+            psi.EnvironmentVariables["CAB_MANAGED_BY_TRAY"] = "1";
             _daemonProcess = Process.Start(psi);
+        }
+
+        /// <summary>
+        /// 注册浏览器 Native Messaging 原生宿主，使 Chrome/Edge/Firefox 扩展免手填密钥自动鉴权连接
+        /// </summary>
+        public void EnsureNativeMessagingRegistered()
+        {
+            if (!File.Exists(_serverEntry)) return;
+            try
+            {
+                int code;
+                string stderr;
+                ProcessRunner.RunCommandCapture(
+                    _nodeExe,
+                    "\"" + _serverEntry + "\" --register-native-host",
+                    _projectRoot,
+                    5000,
+                    out code,
+                    out stderr
+                );
+            }
+            catch
+            {
+                // 忽略注册表写入异常
+            }
         }
 
         /// <summary>
@@ -264,7 +296,7 @@ namespace ChromeAgentBridgeTray
                 string raw = GetLocalJson(port, path, timeoutMs);
                 if (string.IsNullOrEmpty(raw)) return status;
                 var map = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(raw);
-                if (map == null) return status;
+                if (map == null || !map.ContainsKey("mode") || !map.ContainsKey("ok")) return status;
 
                 status.Reachable = true;
                 object val;
@@ -276,7 +308,7 @@ namespace ChromeAgentBridgeTray
                 if (map.TryGetValue("mode", out val) && val != null) status.Mode = val.ToString();
                 if (map.TryGetValue("extensionConnected", out val) && val is bool) status.ExtensionConnected = (bool)val;
                 if (map.TryGetValue("paused", out val) && val is bool) status.Paused = (bool)val;
-                if (map.TryGetValue("peerCount", out val) && val != null)
+                if ((map.TryGetValue("agentCount", out val) || map.TryGetValue("peerCount", out val)) && val != null)
                 {
                     int cnt;
                     if (int.TryParse(val.ToString(), out cnt)) status.PeerCount = cnt;
@@ -300,6 +332,11 @@ namespace ChromeAgentBridgeTray
                 if (map.TryGetValue("browsers", out val) && val is System.Collections.ICollection)
                 {
                     status.BrowserCount = ((System.Collections.ICollection)val).Count;
+                    foreach (object item in (System.Collections.ICollection)val)
+                    {
+                        var entry = item as Dictionary<string, object>;
+                        if (entry != null) status.BrowserTypes.Add(GetString(entry, "browser", ""));
+                    }
                 }
                 else if (status.ExtensionConnected)
                 {
@@ -580,12 +617,12 @@ namespace ChromeAgentBridgeTray
             try
             {
                 string pkgPath = Path.Combine(_projectRoot, "package.json");
-                if (!File.Exists(pkgPath)) return "1.3.0";
+                if (!File.Exists(pkgPath)) return "1.4.0";
                 string text = File.ReadAllText(pkgPath, Encoding.UTF8);
                 var map = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text);
                 if (map != null)
                 {
-                    string ver = GetString(map, "version", "1.3.0");
+                    string ver = GetString(map, "version", "1.4.0");
                     if (!string.IsNullOrEmpty(ver)) return ver;
                 }
             }
@@ -593,7 +630,7 @@ namespace ChromeAgentBridgeTray
             {
                 // 忽略异常
             }
-            return "1.3.0";
+            return "1.4.0";
         }
 
         private static bool GetBool(Dictionary<string, object> map, string key)

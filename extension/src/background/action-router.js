@@ -349,7 +349,7 @@ async function handleStatusOrControlAction(action, params) {
   }
 
   if (action === "reload_extension") {
-    const refreshTabs = params.refreshTabs !== false;
+    const refreshTabs = Boolean(params.refreshTabs);
     await chrome.storage.local.set({
       pendingReloadState: {
         refreshTabs,

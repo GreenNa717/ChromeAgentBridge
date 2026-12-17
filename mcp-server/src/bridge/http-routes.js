@@ -65,6 +65,8 @@ export async function handleHubHttpRequest(hub, req, res) {
   }
 
   const browsers = hub.registry.getConnectedBrowsersSummary();
+  // 首个 Agent 可能自己就是 Hub，守护模式则只需统计 Peer。
+  const agentCount = hub.peerClients.size + (hub.servesStdio ? 1 : 0);
   const extensionConnected = browsers.length > 0;
   const defaultBrowserId = hub.registry.getDefaultBrowserId();
   const defaultEntry = hub.registry.resolveBrowserEntry();
@@ -94,6 +96,7 @@ export async function handleHubHttpRequest(hub, req, res) {
       clientConnectedAt: defaultEntry?.connectedAt || hub.clientConnectedAt,
       lastHeartbeatAt: defaultEntry?.lastHeartbeatAt || hub.lastHeartbeatAt,
       peerCount: hub.peerClients.size,
+      agentCount,
     });
     return;
   }
@@ -108,6 +111,7 @@ export async function handleHubHttpRequest(hub, req, res) {
         defaultBrowserId: null,
         browsers: [],
         peerCount: hub.peerClients.size,
+        agentCount,
       });
       return;
     }
@@ -122,6 +126,7 @@ export async function handleHubHttpRequest(hub, req, res) {
         defaultBrowserId,
         browsers,
         peerCount: hub.peerClients.size,
+        agentCount,
         ...status,
       });
     } catch (err) {
@@ -206,7 +211,7 @@ export async function handleHubHttpRequest(hub, req, res) {
   if (req.method === "POST" && reqUrl.pathname === "/update-apply") {
     try {
       const body = await readJsonBody(req).catch(() => ({}));
-      const result = await hub.updater.applyUpdate({ skipExe: Boolean(body?.skipExe) });
+      const result = await hub.applyAndReloadUpdate({ skipExe: Boolean(body?.skipExe) });
       sendJson(res, result.ok ? 200 : 409, result);
     } catch (err) {
       sendJson(res, 500, {

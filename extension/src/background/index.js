@@ -40,14 +40,18 @@ initTabTrackingListeners();
  * @type {Record<string, (msg: any, sendResponse: (res: any) => void) => boolean>}
  */
 const MESSAGE_HANDLERS = {
-  /** 获取当前 HUD 与连接状态快照 */
+  /** 获取当前 HUD 与连接状态快照（等待初始化完成，避免返回冷启动空状态） */
   hud_get_state(_msg, sendResponse, sender) {
-    const snap = getHudSnapshot();
-    if (typeof sender?.tab?.id === "number") {
-      snap.currentTabAuthorized = isTabAuthorized(sender.tab.id);
-    }
-    sendResponse(snap);
-    return false;
+    ensureBootstrapped()
+      .then(() => {
+        const snap = getHudSnapshot();
+        if (typeof sender?.tab?.id === "number") {
+          snap.currentTabAuthorized = isTabAuthorized(sender.tab.id);
+        }
+        sendResponse(snap);
+      })
+      .catch(() => sendResponse(getHudSnapshot()));
+    return true;
   },
 
   /** 在页内 HUD 一键授权或撤销当前标签页 */
@@ -195,6 +199,7 @@ const MESSAGE_HANDLERS = {
     const nextUrl = String(msg.wsUrl || "").trim();
     if (nextUrl) {
       runtimeState.wsUrl = nextUrl;
+      runtimeState.wsUrlCustomized = true;
       persistAndBroadcastState().then(() => {
         wsClient.reconnectNow();
         sendResponse({ ok: true, wsUrl: runtimeState.wsUrl });
@@ -216,12 +221,19 @@ const MESSAGE_HANDLERS = {
     return true;
   },
 
-  /** 触发当前扩展热重载（用于更新构建完成后的平滑切换） */
-  popup_reload_extension(_msg, sendResponse) {
+  /** 切换自动检测并自动更新开关 */
+  popup_set_auto_update(msg, sendResponse) {
+    runtimeState.autoUpdateEnabled = Boolean(msg.enabled);
+    persistAndBroadcastState().then(() => sendResponse(getHudSnapshot()));
+    return true;
+  },
+
+  /** 触发当前扩展温和重载（重载后由后台向现有标签页自动重注最新内容脚本，无需强刷网页） */
+  popup_reload_extension(msg, sendResponse) {
     chrome.storage.local
       .set({
         pendingReloadState: {
-          refreshTabs: true,
+          refreshTabs: Boolean(msg?.refreshTabs),
           targetTabId: runtimeState.lastControlledTabId,
           requestedAt: Date.now(),
         },
@@ -284,61 +296,118 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 /**
- * 扩展重载后自动刷新当前活跃或最近受控的标签页，并热替换注入最新内容脚本
+ * 向所有已打开的可注入标签页温和重注最新内容脚本（替代暴力整页刷新，确保页内 HUD 立即恢复显示）
+ * @returns {Promise<number>} 成功注入的标签页数量
+ */
+async function reinjectOpenTabsContentScript() {
+  let count = 0;
+  try {
+    const tabs = await chrome.tabs.query({});
+    const snapshot = getHudSnapshot();
+    for (const tab of tabs) {
+      if (!tab?.id || !isInjectableUrl(tab.url)) continue;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id, allFrames: true },
+          files: ["dist/content.js"],
+        });
+        chrome.tabs
+          .sendMessage(
+            tab.id,
+            {
+              type: "hud_state",
+              payload: {
+                ...snapshot,
+                currentTabAuthorized: isTabAuthorized(tab.id),
+              },
+            },
+            { frameId: 0 }
+          )
+          .catch(() => {});
+        count += 1;
+      } catch {
+        // 忽略受限制或尚未加载完成的标签页
+      }
+    }
+  } catch {
+    // 忽略标签查询异常
+  }
+  return count;
+}
+
+/**
+ * 扩展重载后恢复活跃标签页状态（默认无缝重注 content.js，仅在显式要求时整页刷新）
  * @param {{ refreshTabs?: boolean, targetTabId?: number | null, requestedAt?: number }} pending 重载标记对象
  * @returns {Promise<void>}
  */
 async function applyPostReloadTabRefresh(pending) {
   if (!pending || typeof pending.requestedAt !== "number") return;
   if (Date.now() - pending.requestedAt > 15000) return;
-  if (!pending.refreshTabs) return;
 
   try {
-    const tabIdsToReload = new Set();
-    const activeTabs = await chrome.tabs.query({ active: true });
-    for (const t of activeTabs) {
-      if (t.id && isInjectableUrl(t.url)) {
-        tabIdsToReload.add(t.id);
-      }
-    }
-    if (typeof pending.targetTabId === "number") {
-      try {
-        const controlled = await chrome.tabs.get(pending.targetTabId);
-        if (controlled?.id && isInjectableUrl(controlled.url)) {
-          tabIdsToReload.add(controlled.id);
+    if (pending.refreshTabs) {
+      const tabIdsToReload = new Set();
+      const activeTabs = await chrome.tabs.query({ active: true });
+      for (const t of activeTabs) {
+        if (t.id && isInjectableUrl(t.url)) {
+          tabIdsToReload.add(t.id);
         }
-      } catch {
-        // 忽略已关闭标签页
       }
+      if (typeof pending.targetTabId === "number") {
+        try {
+          const controlled = await chrome.tabs.get(pending.targetTabId);
+          if (controlled?.id && isInjectableUrl(controlled.url)) {
+            tabIdsToReload.add(controlled.id);
+          }
+        } catch {
+          // 忽略已关闭标签页
+        }
+      }
+      for (const tabId of tabIdsToReload) {
+        await chrome.tabs.reload(tabId).catch(() => {});
+      }
+      pushActionLog("idle", `扩展已自动重载并刷新 ${tabIdsToReload.size} 个页面`);
+      await persistAndBroadcastState();
+    } else {
+      const injected = await reinjectOpenTabsContentScript();
+      pushActionLog("idle", `扩展已更新并热恢复 ${injected} 个标签页状态栏`);
+      await persistAndBroadcastState();
     }
-
-    for (const tabId of tabIdsToReload) {
-      await chrome.tabs.reload(tabId).catch(() => {});
-    }
-
-    pushActionLog("idle", `扩展已自动重载并刷新 ${tabIdsToReload.size} 个页面`);
-    await persistAndBroadcastState();
   } catch {
     // 忽略标签刷新异常
   }
 }
 
+let bootstrapPromise = null;
+
 /**
- * 引导初始化后台状态并启动保活定时器和 WebSocket 连接
+ * 引导初始化后台状态、启动保活定时器、自动重注已开标签页 HUD 并建立连接
  * @returns {Promise<void>}
  */
-async function bootstrapBackground() {
-  await loadInitialState();
-  chrome.alarms.create("keepalive", { periodInMinutes: 1 });
-  wsClient.connect();
+function ensureBootstrapped() {
+  if (bootstrapPromise) return bootstrapPromise;
+  bootstrapPromise = (async () => {
+    await loadInitialState();
+    chrome.alarms.create("keepalive", { periodInMinutes: 1 });
+    wsClient.connect();
 
-  const stored = await chrome.storage.local.get(["pendingReloadState"]);
-  if (stored.pendingReloadState) {
-    await chrome.storage.local.remove("pendingReloadState");
-    await applyPostReloadTabRefresh(stored.pendingReloadState);
-  }
+    const stored = await chrome.storage.local.get(["pendingReloadState"]);
+    if (stored.pendingReloadState) {
+      await chrome.storage.local.remove("pendingReloadState");
+      await applyPostReloadTabRefresh(stored.pendingReloadState);
+    } else {
+      await reinjectOpenTabsContentScript();
+    }
+  })();
+  return bootstrapPromise;
 }
 
-chrome.runtime.onInstalled.addListener(bootstrapBackground);
-chrome.runtime.onStartup.addListener(bootstrapBackground);
-bootstrapBackground();
+chrome.runtime.onInstalled.addListener(() => {
+  bootstrapPromise = null;
+  ensureBootstrapped();
+});
+chrome.runtime.onStartup.addListener(() => {
+  bootstrapPromise = null;
+  ensureBootstrapped();
+});
+ensureBootstrapped();

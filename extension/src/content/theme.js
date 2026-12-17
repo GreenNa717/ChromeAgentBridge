@@ -41,6 +41,11 @@ export function buildHudStylesheet() {
   return `
     :host {
       all: initial;
+      display: block !important;
+      position: fixed !important;
+      inset: 0 !important;
+      z-index: 2147483647 !important;
+      pointer-events: none !important;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
       --cab-bg: ${HUD_THEME_PRESETS.dark.bg};
       --cab-surface: ${HUD_THEME_PRESETS.dark.surface};

@@ -19,6 +19,9 @@ namespace ChromeAgentBridgeTray
         private readonly System.Windows.Forms.Timer _trayPollTimer;
         private readonly EventWaitHandle _activateEvent;
         private RegisteredWaitHandle _activateWaitHandle;
+        /// <summary>构建脚本按 PID 通知当前客户端释放程序及托管的守护进程。</summary>
+        private readonly EventWaitHandle _buildExit;
+        private RegisteredWaitHandle _buildWait;
 
         private ToolStripMenuItem _pauseMenuItem;
         private ToolStripMenuItem _autoStartMenuItem;
@@ -41,7 +44,7 @@ namespace ChromeAgentBridgeTray
             _config = AppConfigStore.Load();
             _manager = new BridgeProcessManager(Application.ExecutablePath, _config.NodePath);
 
-            if (!_config.ShortcutRegistered || !ShortcutHelper.IsShortcutRegistered())
+            if (!_config.ShortcutRegistered || !ShortcutHelper.IsShortcutRegistered() || _manager.Portable)
             {
                 try
                 {
@@ -66,6 +69,8 @@ namespace ChromeAgentBridgeTray
                     // 允许在主界面手动排查并启动
                 }
             }
+
+            ThreadPool.QueueUserWorkItem(delegate { _manager.EnsureNativeMessagingRegistered(); });
 
             _iconConnected = BuildStatusIcon(Color.FromArgb(22, 163, 74));
             _iconPaused = BuildStatusIcon(Color.FromArgb(217, 119, 6));
@@ -102,6 +107,13 @@ namespace ChromeAgentBridgeTray
             _trayPollTimer.Start();
 
             RegisterActivateSignal();
+            _buildExit = new EventWaitHandle(false, EventResetMode.AutoReset,
+                @"Local\ChromeAgentBridge.BuildExit." + System.Diagnostics.Process.GetCurrentProcess().Id);
+            _buildWait = ThreadPool.RegisterWaitForSingleObject(_buildExit, delegate
+            {
+                try { _mainForm.BeginInvoke(new Action(ExitApplication)); }
+                catch (InvalidOperationException) { /* 主窗口已退出 */ }
+            }, null, -1, true);
             UpdateTrayIconStatus();
             ScheduleStartupUpdateCheck();
         }
@@ -185,6 +197,11 @@ namespace ChromeAgentBridgeTray
         {
             var menu = new ContextMenuStrip();
             menu.Items.Add("打开控制面板", null, (s, e) => ShowMainWindow());
+            menu.Items.Add("浏览器与 Agent 接入", null, (s, e) =>
+            {
+                _mainForm.ShowClient(true);
+                ShowMainWindow();
+            });
 
             _pauseMenuItem = new ToolStripMenuItem("暂停 / 恢复 AI 操控", null, (s, e) =>
             {
@@ -233,6 +250,16 @@ namespace ChromeAgentBridgeTray
                 System.Diagnostics.Process.Start("explorer.exe", _manager.ExtensionDir);
             });
 
+            menu.Items.Add("复制配对密钥 (兜底)", null, (s, e) =>
+            {
+                string tok = _manager.ReadLocalBridgeToken();
+                if (!string.IsNullOrEmpty(tok))
+                {
+                    Clipboard.SetText(tok);
+                    _notifyIcon.ShowBalloonTip(2500, "ChromeAgentBridge", "已复制配对密钥到剪贴板", ToolTipIcon.Info);
+                }
+            });
+
             menu.Items.Add("检查 GitHub 更新", null, (s, e) =>
             {
                 ShowMainWindow();
@@ -264,6 +291,7 @@ namespace ChromeAgentBridgeTray
         private void ScheduleStartupUpdateCheck()
         {
             int port = _config.Port;
+            bool autoUpdate = _config.AutoUpdate;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 Thread.Sleep(2000);
@@ -280,6 +308,54 @@ namespace ChromeAgentBridgeTray
                 }
 
                 if (res == null || _mainForm.IsDisposed) return;
+
+                if (autoUpdate && res.Ok && res.HasUpdate && res.CanAutoUpdate)
+                {
+                    UpdateApplyResult applyRes = null;
+                    try
+                    {
+                        applyRes = _manager.ApplyUpdate(port);
+                    }
+                    catch
+                    {
+                        applyRes = null;
+                    }
+
+                    if (applyRes != null && applyRes.Ok && applyRes.Updated && !_mainForm.IsDisposed)
+                    {
+                        try
+                        {
+                            if (_mainForm.IsHandleCreated)
+                            {
+                                _mainForm.BeginInvoke(new Action(delegate
+                                {
+                                    if (_mainForm.IsDisposed) return;
+                                    var refreshed = new UpdateCheckResult
+                                    {
+                                        Ok = true,
+                                        HasUpdate = false,
+                                        CurrentVersion = _manager.ReadLocalPackageVersion(),
+                                        Reason = applyRes.Message ?? "已自动更新到最新版本",
+                                    };
+                                    _mainForm.ApplyUpdateCheckFromHost(refreshed, false);
+                                    _mainForm.RefreshStatus();
+                                    UpdateTrayIconStatus();
+                                    if (!applyRes.ExePendingRestart)
+                                    {
+                                        _notifyIcon.ShowBalloonTip(4000, "ChromeAgentBridge 已自动更新", refreshed.Reason, ToolTipIcon.Info);
+                                    }
+                                    else
+                                    {
+                                        _notifyIcon.ShowBalloonTip(5000, "ChromeAgentBridge 已自动更新", refreshed.Reason, ToolTipIcon.Info);
+                                    }
+                                }));
+                            }
+                        }
+                        catch { }
+                        return;
+                    }
+                }
+
                 try
                 {
                     if (_mainForm.IsHandleCreated)
@@ -385,6 +461,8 @@ namespace ChromeAgentBridgeTray
             _trayPollTimer.Stop();
             _trayPollTimer.Dispose();
             if (_activateWaitHandle != null) _activateWaitHandle.Unregister(null);
+            if (_buildWait != null) _buildWait.Unregister(null);
+            _buildExit.Dispose();
             _notifyIcon.Visible = false;
             _notifyIcon.Dispose();
             _manager.Dispose();

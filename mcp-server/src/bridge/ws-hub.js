@@ -7,13 +7,17 @@
  * 3. 所有敏感通道与控制接口均经由 `auth.js` 校验本地共享 Token 与扩展来源。
  */
 
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
 import { BRIDGE_CONFIG } from "../config/constants.js";
 import { authorizeUpgradeRequest, ensureLocalBridgeToken, verifyBridgeToken } from "./auth.js";
 import { BrowserRegistry } from "./browser-registry.js";
 import { handleHubHttpRequest } from "./http-routes.js";
+import { readLocalTrayConfig } from "./native-host.js";
 import { UpdateManager } from "./updater.js";
 
 /**
@@ -41,6 +45,8 @@ export class BridgeHubManager {
     this.registry = new BrowserRegistry();
     /** 当前连入的 MCP Peer 客户端集合 */
     this.peerClients = new Set();
+    /** 当前进程是否直接承载 Agent 的 stdio 会话。 */
+    this.servesStdio = false;
     /** 请求 ID 到来源 Peer 的路由表 */
     this.peerRouteMap = new Map();
     /** Peer 模式下连向 Hub 的 WebSocket 客户端 */
@@ -63,6 +69,10 @@ export class BridgeHubManager {
     this.wsWatchdogTimer = null;
     /** GitHub 自动更新检测器 */
     this.updater = new UpdateManager();
+    /** 后台自动更新定时器 */
+    this.autoUpdateTimer = null;
+    /** 后台自动更新首轮检查定时器 */
+    this.autoUpdateStartupTimer = null;
     /** 是否处于主动停止阶段 */
     this.stopping = false;
   }
@@ -145,7 +155,9 @@ export class BridgeHubManager {
       this.wss = wss;
       this.mode = "hub";
       this.lastNetworkError = null;
+      this.notifyReady();
       this.startWsWatchdog();
+      this.startAutoUpdateLoop();
       console.error(`[chrome-agent-bridge] Hub 服务已启动: ${this.getWsUrl()}`);
     });
 
@@ -221,6 +233,7 @@ export class BridgeHubManager {
    */
   cleanupHubServers() {
     this.stopWsWatchdog();
+    this.stopAutoUpdateLoop();
     if (this.wss) {
       try {
         this.wss.close();
@@ -887,6 +900,103 @@ export class BridgeHubManager {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  /**
+   * 启动后台定时自动更新检测与应用循环（仅当 config.autoUpdate === true 且本地配置开启时生效）
+   */
+  startAutoUpdateLoop() {
+    this.stopAutoUpdateLoop();
+    if (this.config.autoUpdate !== true) return;
+    if (readLocalTrayConfig().autoUpdate === false) return;
+
+    const runCycle = async () => {
+      if (this.stopping || this.mode !== "hub") return;
+      if (readLocalTrayConfig().autoUpdate === false) return;
+      try {
+        const check = await this.updater.checkForUpdates({ force: false });
+        if (check?.ok && check.hasUpdate && check.canAutoUpdate) {
+          console.error(`[chrome-agent-bridge] 发现远端更新 (${check.latestCommit || check.latestVersion})，正在自动拉取重建...`);
+          await this.applyAndReloadUpdate({ skipExe: true });
+        }
+      } catch {
+        // 忽略后台周期检测异常（如离线）
+      }
+    };
+
+    this.autoUpdateStartupTimer = setTimeout(() => {
+      this.autoUpdateStartupTimer = null;
+      runCycle();
+    }, 8000);
+    this.autoUpdateStartupTimer.unref?.();
+
+    this.autoUpdateTimer = setInterval(runCycle, 3 * 60 * 60 * 1000);
+    this.autoUpdateTimer.unref?.();
+  }
+
+  /**
+   * 停止后台自动更新定时器
+   */
+  stopAutoUpdateLoop() {
+    if (this.autoUpdateStartupTimer) {
+      clearTimeout(this.autoUpdateStartupTimer);
+      this.autoUpdateStartupTimer = null;
+    }
+    if (this.autoUpdateTimer) {
+      clearInterval(this.autoUpdateTimer);
+      this.autoUpdateTimer = null;
+    }
+  }
+
+  /**
+   * 统一执行更新拉取重建、温和重载在线浏览器扩展，并在独立守护模式下平滑自重启
+   * @param {{ skipExe?: boolean }} [options={}] 更新选项
+   * @returns {Promise<Record<string, any>>}
+   */
+  async applyAndReloadUpdate(options = {}) {
+    const result = await this.updater.applyUpdate(options);
+    if (!result?.ok || !result.updated) {
+      return result;
+    }
+
+    // 向所有在线扩展下发温和重载（不强刷用户网页，由扩展重启后主动重注 HUD）
+    const browsers = this.registry.getConnectedBrowsersSummary(this.sessionId);
+    for (const b of browsers) {
+      this.callExtension("reload_extension", { browser: b.browserId, refreshTabs: false }, 2000).catch(() => {});
+    }
+
+    // 若后端源码变化且当前为独立 --daemon（非托盘托管），释放端口后自举拉起新版守护接班
+    const isStandaloneDaemon =
+      process.argv.includes("--daemon") &&
+      process.env.CAB_MANAGED_BY_TRAY !== "1" &&
+      this.mode === "hub";
+
+    if (result.mcpChanged && isStandaloneDaemon) {
+      const entryPath = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "..",
+        "..",
+        "index.js"
+      );
+      setTimeout(async () => {
+        try {
+          await this.stop();
+          const child = spawn(process.execPath, [entryPath, "--daemon"], {
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true,
+            env: { ...process.env, CHROME_BRIDGE_PORT: String(this.config.port) },
+          });
+          child.unref();
+        } catch {
+          // 忽略自重启拉起异常
+        } finally {
+          process.exit(0);
+        }
+      }, 300);
+    }
+
+    return result;
   }
 
   /**

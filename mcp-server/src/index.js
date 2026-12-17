@@ -6,10 +6,15 @@
  * 2. 纯守护模式（--daemon）：仅启动本地 WebSocket Hub 与 HTTP `/health`，由桌面托盘程序托管。
  */
 
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BRIDGE_CONFIG } from "./config/constants.js";
 import { BridgeHubManager } from "./bridge/ws-hub.js";
+import { registerNativeMessagingHosts, runNativeHostSession, readLocalTrayConfig } from "./bridge/native-host.js";
+import { AgentSession, readBrowserOption } from "./bridge/agent-session.js";
+import { runToolCommand } from "./tools/cli.js";
 import { registerAllTools } from "./tools/registry.js";
 import { registerStatusTools } from "./tools/status-tools.js";
 import { registerTabTools } from "./tools/tab-tools.js";
@@ -31,7 +36,21 @@ function isDaemonMode(argv) {
  * @returns {Promise<void>}
  */
 async function main() {
-  const hub = new BridgeHubManager(BRIDGE_CONFIG);
+  const argv = process.argv.slice(2);
+  if (argv.includes("--native-host")) {
+    await runNativeHostSession();
+    process.exit(0);
+  }
+  if (argv.includes("--register-native-host")) {
+    const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+    registerNativeMessagingHosts(projectRoot);
+    process.exit(0);
+  }
+
+  // Agent 只保存入口和浏览器，不保存 Token 或易失的端口。启动时跟随托盘配置。
+  const preferred = readBrowserOption(argv);
+  const port = process.env.CHROME_BRIDGE_PORT ? BRIDGE_CONFIG.port : readLocalTrayConfig().port;
+  const hub = new BridgeHubManager({ ...BRIDGE_CONFIG, port });
   hub.start();
 
   // 注册进程退出信号，确保端口与 Socket 干净释放
@@ -42,7 +61,7 @@ async function main() {
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 
-  if (isDaemonMode(process.argv.slice(2))) {
+  if (isDaemonMode(argv)) {
     console.error("[chrome-agent-bridge] 运行于纯守护模式 (--daemon)");
     return;
   }
@@ -52,7 +71,7 @@ async function main() {
     version: BRIDGE_CONFIG.serverVersion,
   });
 
-  registerAllTools(server, hub, [
+  registerAllTools(server, new AgentSession(hub, preferred), [
     registerStatusTools,
     registerTabTools,
     registerInspectTools,
@@ -60,8 +79,22 @@ async function main() {
     registerDebugTools,
   ]);
 
+  if (argv.includes("--tools") || argv.includes("--call")) {
+    try {
+      await hub.ensureBridgeReady(2500, false);
+      await runToolCommand(server, argv);
+    } finally {
+      await hub.stop();
+    }
+    return;
+  }
+
+  // Agent 关闭标准输入时一并释放自己的 Socket，避免短会话留下常驻 Node 进程。
+  process.stdin.once("end", shutdown);
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  // 当前进程也可能本身就是 Hub，此时仅统计 Peer 会漏掉第一个 Agent。
+  hub.servesStdio = true;
   console.error("[chrome-agent-bridge] MCP stdio 通道已连接");
 }
 

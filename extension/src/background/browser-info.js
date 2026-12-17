@@ -14,14 +14,16 @@ let cachedBrowserInfo = null;
 
 /**
  * 解析 User-Agent 与浏览器特征对象识别宿主浏览器名称与版本
+ * @param {Navigator} [runtime] 当前浏览器或测试时注入的 Navigator
  * @returns {Promise<{ browser: string, browserName: string, version: string }>}
  */
-async function detectBrowserBrand() {
-  const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
-
-  const edgMatch = /\bEdg\/([\d.]+)/.exec(ua);
-  if (edgMatch) {
-    return { browser: "edge", browserName: "Microsoft Edge", version: edgMatch[1] };
+export async function detectBrowserBrand(runtime = globalThis.navigator) {
+  const ua = runtime?.userAgent || "";
+  // Edge 同时带 Chromium 标识。UA 被精简时仍可用低熵 Client Hints 识别品牌。
+  const edgMatch = /\b(?:Edg|Edge)\/([\d.]+)/i.exec(ua);
+  const edge = runtime?.userAgentData?.brands?.find((item) => /^Microsoft Edge$/i.test(item.brand));
+  if (edgMatch || edge) {
+    return { browser: "edge", browserName: "Microsoft Edge", version: edgMatch?.[1] || edge.version || "" };
   }
 
   const oprMatch = /\b(?:OPR|Opera)\/([\d.]+)/.exec(ua);
@@ -35,13 +37,13 @@ async function detectBrowserBrand() {
   }
 
   const ffMatch = /\bFirefox\/([\d.]+)/.exec(ua);
-  if (ffMatch || (typeof browser !== "undefined" && !chrome?.debugger)) {
+  if (ffMatch || (typeof browser !== "undefined" && !globalThis.chrome?.debugger)) {
     return { browser: "firefox", browserName: "Mozilla Firefox", version: ffMatch?.[1] || "" };
   }
 
   try {
-    if (typeof navigator !== "undefined" && navigator.brave && typeof navigator.brave.isBrave === "function") {
-      const isBrave = await navigator.brave.isBrave();
+    if (typeof runtime?.brave?.isBrave === "function") {
+      const isBrave = await runtime.brave.isBrave();
       if (isBrave) {
         const chMatch = /\bChrome\/([\d.]+)/.exec(ua);
         return { browser: "brave", browserName: "Brave", version: chMatch?.[1] || "" };

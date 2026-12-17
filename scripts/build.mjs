@@ -5,7 +5,7 @@
  * 1. 使用 esbuild 并行编译后端（mcp-server/dist/index.js）与扩展前后端（extension/dist/*.js）。
  * 2. 使用 Windows 内置 .NET csc.exe 将桌面托盘程序编译为轻量单文件 `dist/ChromeAgentBridge.exe`。
  * 3. 调用 `--register-shortcut` 自动刷新 Windows 开始菜单快捷方式以便在 Windows 搜索中被检索。
- * 4. 若本机桥接服务和 Chrome 扩展在线，自动触发 `reload_extension` 重载扩展并刷新当前页面。
+ * 4. 刷新本机启动入口、按需温和重载扩展，可额外生成带运行时的免安装客户端。
  */
 
 import { execFileSync } from "node:child_process";
@@ -14,20 +14,14 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { ensureLocalBridgeToken, getBridgeTokenPath } from "../mcp-server/src/bridge/auth.js";
+import { ensureLocalBridgeToken } from "../mcp-server/src/bridge/auth.js";
+import { registerNativeMessagingHosts, readLocalTrayConfig } from "../mcp-server/src/bridge/native-host.js";
+import { pauseClient, resumeClient } from "./client-process.mjs";
+import { packageClient } from "./package-client.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
-const BRIDGE_PORT = Number.parseInt(process.env.CHROME_BRIDGE_PORT || "18923", 10);
-
-/**
- * 确保本机共享鉴权 Token 已生成于用户私有数据目录（绝不写入扩展源码或编译产物）
- * @returns {string} 本地 Token 文件路径
- */
-function ensureLocalTokenReady() {
-  ensureLocalBridgeToken();
-  return getBridgeTokenPath();
-}
+const BRIDGE_PORT = readLocalTrayConfig().port;
 
 /** 解析命令行开关 */
 const args = new Set(process.argv.slice(2));
@@ -35,17 +29,34 @@ const jsOnly = args.has("--js-only");
 const exeOnly = args.has("--exe-only");
 const exePending = args.has("--exe-pending");
 const noReload = args.has("--no-reload");
+/** 纯构建不注册系统入口、不启动程序、不接触运行中的浏览器。 */
+const artifactsOnly = args.has("--artifacts-only");
+/** 同一次编译同时输出含运行时的免安装 ZIP。 */
+const withClient = args.has("--client");
 
 /**
  * 并行编译后端与扩展前端 JS 产物
- * @returns {Promise<void>}
+ * @returns {Promise<import("esbuild").BuildResult>} 部署模块的依赖元数据，供便携包收集许可。
  */
 async function buildJsBundles() {
   const t0 = performance.now();
-  const tokenPath = ensureLocalTokenReady();
-  console.log(`[build] 本机鉴权 Token 就绪（仅存于用户目录: ${tokenPath}，不打入扩展产物）`);
+  if (!artifactsOnly) ensureLocalBridgeToken();
 
-  await Promise.all([
+  const [deployment] = await Promise.all([
+    // 独立的配置管理工具，不由 MCP 主服务加载，也不向浏览器暴露写入接口。
+    build({
+      absWorkingDir: ROOT_DIR, entryPoints: ["client/deploy.js"],
+      outfile: path.join(ROOT_DIR, "mcp-server/dist/deploy.js"),
+      // jsonc-parser 的 UMD 入口使用动态 require，必须选 ESM 入口才能在无 node_modules 的发行包中运行。
+      mainFields: ["module", "main"],
+      bundle: true, platform: "node", format: "esm", target: "node20", metafile: true,
+    }),
+    // 高频 Native Messaging 配对独立编译，避免为读取配置而加载整个 MCP SDK。
+    build({
+      absWorkingDir: ROOT_DIR, entryPoints: ["mcp-server/src/bridge/native-host.js"],
+      outfile: path.join(ROOT_DIR, "mcp-server/dist/native.js"),
+      bundle: true, platform: "node", format: "esm", target: "node20",
+    }),
     // 后端 MCP Server（保留外部 node_modules 引用以保持产物精简）
     build({
       entryPoints: [path.join(ROOT_DIR, "mcp-server/src/index.js")],
@@ -95,6 +106,7 @@ async function buildJsBundles() {
 
   const dt = Math.round(performance.now() - t0);
   console.log(`[build] 前后端 JS 编译完成 (${dt} ms)`);
+  return deployment;
 }
 
 /**
@@ -121,11 +133,12 @@ function buildFirefoxExtensionPackage() {
   );
 
   const rawManifest = JSON.parse(fs.readFileSync(path.join(srcExtDir, "manifest.json"), "utf8"));
+  const { key: _chromiumKey, ...restManifest } = rawManifest;
   const ffPermissions = (rawManifest.permissions || []).filter(
     (p) => p !== "debugger" && p !== "tabGroups"
   );
   const ffManifest = {
-    ...rawManifest,
+    ...restManifest,
     permissions: ffPermissions,
     background: {
       page: "background.html",
@@ -205,7 +218,7 @@ function buildTrayExe() {
   }
 
   // 注册 Windows 开始菜单快捷方式（生成 pending 镜像时跳过，由重启替换后再生效）
-  if (!exePending) {
+  if (!exePending && !artifactsOnly) {
     execFileSync(outExe, ["--register-shortcut"], { stdio: "inherit" });
   }
 
@@ -215,7 +228,7 @@ function buildTrayExe() {
 }
 
 /**
- * 若当前本机 Hub 已启动且 Chrome 扩展在线，自动发送重载扩展并刷新活跃标签页指令
+ * 温和重载在线扩展，保留正在编辑的网页和输入状态。
  * @returns {Promise<void>}
  */
 function triggerExtensionAutoReload() {
@@ -223,7 +236,7 @@ function triggerExtensionAutoReload() {
     const token = ensureLocalBridgeToken();
     const body = JSON.stringify({
       action: "reload_extension",
-      params: { refreshTabs: true },
+      params: { refreshTabs: false },
     });
 
     const req = http.request(
@@ -248,7 +261,7 @@ function triggerExtensionAutoReload() {
           try {
             const parsed = JSON.parse(raw);
             if (res.statusCode === 200 && parsed?.ok) {
-              console.log("[build] 已自动通知 Chrome 重载扩展并刷新当前页面");
+              console.log("[build] 已通知扩展重载，无需刷新当前页面");
             } else {
               console.log(`[build] 未触发扩展自动重载 (${parsed?.error || res.statusCode})`);
             }
@@ -279,16 +292,27 @@ function triggerExtensionAutoReload() {
  */
 async function main() {
   const totalStart = performance.now();
-  if (!exeOnly) {
-    await buildJsBundles();
-    buildFirefoxExtensionPackage();
+  if (withClient && (jsOnly || exeOnly || exePending || process.platform !== "win32")) {
+    throw new Error("免安装包需要在 Windows 上同时构建 JS 与 EXE。");
   }
-  if (!jsOnly && process.platform === "win32") {
-    buildTrayExe();
+  const windowsBuild = !jsOnly && process.platform === "win32";
+  const restore = windowsBuild && !exePending && !artifactsOnly && pauseClient(ROOT_DIR);
+  let deployment;
+  try {
+    if (!exeOnly) {
+      deployment = await buildJsBundles();
+      buildFirefoxExtensionPackage();
+      if (!artifactsOnly) {
+        const info = registerNativeMessagingHosts(ROOT_DIR);
+        console.log("[build] Native Messaging：" + info.chromiumManifest);
+      }
+    }
+    if (windowsBuild) buildTrayExe();
+  } finally {
+    if (restore) resumeClient(ROOT_DIR);
   }
-  if (!exeOnly && !noReload) {
-    await triggerExtensionAutoReload();
-  }
+  if (!exeOnly && !noReload && !artifactsOnly) await triggerExtensionAutoReload();
+  if (withClient) await packageClient(ROOT_DIR, deployment);
   const totalMs = Math.round(performance.now() - totalStart);
   console.log(`[build] 全部构建完成，总耗时 ${totalMs} ms`);
 }

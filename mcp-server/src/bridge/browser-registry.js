@@ -7,9 +7,13 @@
  * 3. 解析 `browser` 显式参数（精确 ID 或浏览器类型别名）并输出统一的在线浏览器摘要。
  */
 
-/**
- * 多浏览器与会话路由注册表类
- */
+/** 统一桌面别名；精确实例 ID（如 edge-2）不变。 */
+export function normalizeBrowser(value) {
+  const key = String(value || "").trim().toLowerCase();
+  return /^(?:msedge(?:\.exe)?|microsoft[ _-]?edge)$/.test(key) ? "edge" : key;
+}
+
+/** 多浏览器与会话路由注册表类 */
 export class BrowserRegistry {
   /**
    * 初始化注册表状态
@@ -204,7 +208,7 @@ export class BrowserRegistry {
    * @returns {Record<string, any> | null} 匹配的连接条目
    */
   resolveBrowserEntry(targetBrowser, sessionId) {
-    const raw = typeof targetBrowser === "string" ? targetBrowser.trim().toLowerCase() : "";
+    const raw = normalizeBrowser(targetBrowser);
     if (!raw) {
       const defId = this.getDefaultBrowserId(sessionId);
       if (defId && this.browsers.has(defId)) {

@@ -4,6 +4,12 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
+// 资源管理器和启动入口都可直接核对实际客户端版本。
+[assembly: System.Reflection.AssemblyTitle("ChromeAgentBridge")]
+[assembly: System.Reflection.AssemblyProduct("ChromeAgentBridge")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+
 namespace ChromeAgentBridgeTray
 {
     /// <summary>
@@ -30,8 +36,18 @@ namespace ChromeAgentBridgeTray
             {
                 if (string.Equals(arg, "--register-shortcut", StringComparison.OrdinalIgnoreCase))
                 {
-                    var mgr = new BridgeProcessManager(Application.ExecutablePath);
-                    ShortcutHelper.RegisterStartMenuShortcut(Application.ExecutablePath, mgr.ProjectRoot);
+                    try
+                    {
+                        using (var mgr = new BridgeProcessManager(Application.ExecutablePath))
+                        {
+                            ShortcutHelper.RegisterStartMenuShortcut(Application.ExecutablePath, mgr.ProjectRoot);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine("刷新启动入口失败：" + ex.Message);
+                        Environment.ExitCode = 1;
+                    }
                     return;
                 }
             }

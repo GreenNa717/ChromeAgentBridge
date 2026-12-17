@@ -26,7 +26,7 @@ namespace ChromeAgentBridgeTray
         private TextBox _portInput;
         private Button _applyPortBtn;
         private Button _themeToggleBtn;
-        private Button _copyTokenBtn;
+        private Button _autoUpdateBtn;
         private Panel _updateCard;
         private Label _updateStatusLabel;
         private Button _checkUpdateBtn;
@@ -65,8 +65,10 @@ namespace ChromeAgentBridgeTray
 
             AutoScaleMode = AutoScaleMode.None;
             InitializeLayout();
+            InitializeClient();
             ApplyTheme();
-            CreateHandle();
+            // DPI 检测或滚动布局可能已创建句柄；重复创建会让客户端在启动时异常退出。
+            if (!IsHandleCreated) CreateHandle();
         }
 
         /// <summary>将逻辑像素按系统 DPI 倍率换算为实际像素</summary>
@@ -119,11 +121,11 @@ namespace ChromeAgentBridgeTray
             _headerCard.Controls.Add(_activeTabLabel);
             Controls.Add(_headerCard);
 
-            // 2. 端口、主题与配对密钥卡片
+            // 2. 端口、主题与自动更新卡片
             _configCard = CreateCard(pad, S(146), cardWidth, S(138));
             _portTitleLabel = new Label
             {
-                Text = "本地端口、外观同步与扩展配对密钥",
+                Text = "本地端口、外观同步与自动更新策略",
                 Font = ThemePalette.LabelFont,
                 TextAlign = ContentAlignment.MiddleCenter,
                 Location = new Point(S(14), S(12)),
@@ -148,14 +150,20 @@ namespace ChromeAgentBridgeTray
             );
             _themeToggleBtn.Click += (s, e) => ToggleTheme();
 
-            _copyTokenBtn = CreateFlatButton("复制本机配对密钥 (Bridge Token)", S(20), S(86), cardWidth - S(40), S(34));
-            _copyTokenBtn.Click += (s, e) => CopyBridgeToken();
+            _autoUpdateBtn = CreateFlatButton(
+                _config.AutoUpdate ? "自动检测与更新：开" : "自动检测与更新：关",
+                S(20),
+                S(86),
+                cardWidth - S(40),
+                S(34)
+            );
+            _autoUpdateBtn.Click += (s, e) => ToggleAutoUpdate();
 
             _configCard.Controls.Add(_portTitleLabel);
             _configCard.Controls.Add(_portInput);
             _configCard.Controls.Add(_applyPortBtn);
             _configCard.Controls.Add(_themeToggleBtn);
-            _configCard.Controls.Add(_copyTokenBtn);
+            _configCard.Controls.Add(_autoUpdateBtn);
             Controls.Add(_configCard);
 
             int halfW = (cardWidth - S(48)) / 2;
@@ -319,6 +327,7 @@ namespace ChromeAgentBridgeTray
             _hintLabel.ForeColor = _palette.Muted;
             _themeToggleBtn.Text = _config.Theme == "light" ? "切到深色" : "切到浅色";
             RefreshUpdateControlsStyle();
+            ApplyClientTheme();
         }
 
         private void RunAsyncAction(Action work, Action onComplete, string errorTitle)
@@ -373,28 +382,18 @@ namespace ChromeAgentBridgeTray
             }
         }
 
-        private void CopyBridgeToken()
+        private void ToggleAutoUpdate()
         {
-            string token = _manager.ReadLocalBridgeToken();
-            if (string.IsNullOrEmpty(token))
+            _config.AutoUpdate = !_config.AutoUpdate;
+            AppConfigStore.Save(_config);
+            if (_autoUpdateBtn != null)
             {
-                MessageBox.Show(
-                    this,
-                    "尚未生成本机配对密钥，请先启动一次守护服务或运行 npm run build。\n路径：" + _manager.GetBridgeTokenPath(),
-                    "未找到密钥",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information
-                );
-                return;
+                _autoUpdateBtn.Text = _config.AutoUpdate ? "自动检测与更新：开" : "自动检测与更新：关";
             }
-            Clipboard.SetText(token);
-            MessageBox.Show(
-                this,
-                "已复制本机配对密钥到剪贴板！\n请打开浏览器扩展弹窗粘贴并点击「保存密钥」完成一次配对。",
-                "复制成功",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information
-            );
+            if (_config.AutoUpdate)
+            {
+                CheckUpdatesAsync(false, false);
+            }
         }
 
         private void ApplyPort()
@@ -461,6 +460,7 @@ namespace ChromeAgentBridgeTray
         private void ApplyStatusToUi(BridgeHealthStatus status, bool notifyTray = true)
         {
             if (IsDisposed) return;
+            _clientHome.DisplayStatus(status);
             if (!status.Reachable)
             {
                 _statusSummaryLabel.Text = string.Format("服务未运行（端口 {0} 空闲）", _config.Port);

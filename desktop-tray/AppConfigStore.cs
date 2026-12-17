@@ -17,6 +17,8 @@ namespace ChromeAgentBridgeTray
         public string Theme { get; set; }
         /// <summary>启动桌面端时是否自动启动本地守护进程</summary>
         public bool AutoStartDaemon { get; set; }
+        /// <summary>发现可用更新时是否自动拉取并重建</summary>
+        public bool AutoUpdate { get; set; }
         /// <summary>是否已注册过开始菜单快捷方式</summary>
         public bool ShortcutRegistered { get; set; }
         /// <summary>可选自定义 node.exe 路径（留空则自动探测系统安装位置）</summary>
@@ -30,6 +32,7 @@ namespace ChromeAgentBridgeTray
             Port = 18923;
             Theme = "dark";
             AutoStartDaemon = true;
+            AutoUpdate = true;
             ShortcutRegistered = false;
             NodePath = string.Empty;
         }
@@ -81,6 +84,10 @@ namespace ChromeAgentBridgeTray
                 {
                     cfg.AutoStartDaemon = (bool)val;
                 }
+                if (map.TryGetValue("AutoUpdate", out val) && val is bool)
+                {
+                    cfg.AutoUpdate = (bool)val;
+                }
                 if (map.TryGetValue("ShortcutRegistered", out val) && val is bool)
                 {
                     cfg.ShortcutRegistered = (bool)val;
@@ -111,7 +118,8 @@ namespace ChromeAgentBridgeTray
                 }
                 var serializer = new JavaScriptSerializer();
                 string json = serializer.Serialize(cfg);
-                File.WriteAllText(ConfigPath, json, Encoding.UTF8);
+                // 无 BOM 的 UTF-8 同时兼容 .NET 和 Node，避免自定义端口回落到默认值。
+                File.WriteAllText(ConfigPath, json, new UTF8Encoding(false));
             }
             catch
             {

@@ -26,8 +26,16 @@ export const HIGH_RISK_KEYWORDS = HIGH_RISK_ZH_PHRASES;
 /** 扩展运行期内存状态对象 */
 export const runtimeState = {
   wsUrl: DEFAULT_WS_URL,
+  wsUrlCustomized: false,
+  lastNativeWsUrl: "",
   bridgeToken: "",
   connected: false,
+  hubReachable: false,
+  nativeHostAvailable: null,
+  nativeHostError: "",
+  connectionStatus: "initializing",
+  autoUpdateEnabled: true,
+  updateInfo: null,
   paused: false,
   lastPauseCategory: "",
   hudVisible: true,
@@ -295,8 +303,15 @@ export function pushActionLog(state, text) {
  */
 export function getHudSnapshot() {
   return {
+    wsUrl: runtimeState.wsUrl,
     connected: runtimeState.connected,
     hasBridgeToken: Boolean(runtimeState.bridgeToken),
+    hubReachable: runtimeState.hubReachable,
+    nativeHostAvailable: runtimeState.nativeHostAvailable,
+    nativeHostError: runtimeState.nativeHostError,
+    connectionStatus: runtimeState.connectionStatus,
+    autoUpdateEnabled: runtimeState.autoUpdateEnabled,
+    updateInfo: runtimeState.updateInfo,
     paused: runtimeState.paused,
     hudVisible: runtimeState.hudVisible,
     hudDock: runtimeState.hudDock,
@@ -368,7 +383,9 @@ export async function broadcastHudToActiveTabs() {
 export async function loadInitialState() {
   const stored = await chrome.storage.local.get([
     "wsUrl",
+    "wsUrlCustomized",
     "bridgeToken",
+    "autoUpdateEnabled",
     "paused",
     "hudVisible",
     "hudDock",
@@ -384,8 +401,14 @@ export async function loadInitialState() {
   if (typeof stored.wsUrl === "string" && stored.wsUrl.trim()) {
     runtimeState.wsUrl = stored.wsUrl.trim();
   }
+  if (typeof stored.wsUrlCustomized === "boolean") {
+    runtimeState.wsUrlCustomized = stored.wsUrlCustomized;
+  }
   if (typeof stored.bridgeToken === "string" && stored.bridgeToken.trim()) {
     runtimeState.bridgeToken = stored.bridgeToken.trim();
+  }
+  if (typeof stored.autoUpdateEnabled === "boolean") {
+    runtimeState.autoUpdateEnabled = stored.autoUpdateEnabled;
   }
   if (typeof stored.paused === "boolean") {
     runtimeState.paused = stored.paused;
@@ -446,8 +469,13 @@ export async function persistAndBroadcastState() {
   }
   await chrome.storage.local.set({
     wsUrl: runtimeState.wsUrl,
+    wsUrlCustomized: runtimeState.wsUrlCustomized,
     bridgeToken: runtimeState.bridgeToken,
+    autoUpdateEnabled: runtimeState.autoUpdateEnabled,
     connected: runtimeState.connected,
+    connectionStatus: runtimeState.connectionStatus,
+    hubReachable: runtimeState.hubReachable,
+    nativeHostAvailable: runtimeState.nativeHostAvailable,
     paused: runtimeState.paused,
     hudVisible: runtimeState.hudVisible,
     hudDock: runtimeState.hudDock,

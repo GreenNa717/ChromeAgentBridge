@@ -9,6 +9,45 @@ import path from "node:path";
 import test from "node:test";
 import { compareSemver, isLoopbackUrl } from "../shared/semver.js";
 import { UpdateManager } from "../mcp-server/src/bridge/updater.js";
+import { getAgentCatalog, configSnippet } from "../client/agent-catalog.js";
+import { configureAgent } from "../client/config-store.js";
+
+test("Agent 部署：9 个适配器、路径转义、备份、更新、冲突保护与移除", () => {
+  // 只在独立的临时目录生成配置，覆盖 BOM、注释、中文及含空格路径。
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cab-agent-test-"));
+  const launch = { node: "D:\\我的 应用\\node.exe", entry: "D:\\我的 应用\\mcp-server\\index.js" };
+  try {
+    const agents = getAgentCatalog(tmpDir, {});
+    assert.equal(agents.length, 9);
+    for (const agent of agents) {
+      const invoke = (action, browser = "edge") => configureAgent(agent, launch, action, browser);
+      assert.equal(invoke("list").browser, null);
+      assert.equal(invoke("apply").browser, "edge", agent.id);
+      assert.equal(invoke("apply").changed, false);
+      assert.equal(invoke("remove").browser, null);
+      const original = "\uFEFF" + (agent.format === "codex" ? "# keep\r\n[preferences]\r\nlevel = 1\r\n"
+        : '{\r\n  // keep\r\n  "preferences": { "level": 1 }\r\n}');
+      fs.writeFileSync(agent.file, original);
+      const result = invoke("apply");
+      assert.equal(result.ok, true, agent.id + ": " + result.error);
+      assert.equal(fs.readFileSync(result.backup, "utf8"), original);
+      assert.equal(invoke("apply", "chrome").browser, "chrome");
+      assert.equal(invoke("list").browser, "chrome");
+      assert.equal(invoke("remove").changed, true);
+      assert.match(fs.readFileSync(agent.file, "utf8"), /^\uFEFF[\s\S]*keep[\s\S]*level/);
+      const foreign = configSnippet(agent.format, { ...launch, node: "other.exe" }, "");
+      fs.writeFileSync(agent.file, foreign);
+      assert.equal(invoke("apply").ok, false);
+      assert.equal(invoke("remove").ok, false);
+      assert.equal(fs.readFileSync(agent.file, "utf8"), foreign);
+      fs.writeFileSync(agent.file, "[broken");
+      assert.equal(invoke("apply").ok, false);
+      assert.equal(fs.readFileSync(agent.file, "utf8"), "[broken");
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test("shared/semver.js 正确比较版本号并校验回环 URL", () => {
   assert.equal(compareSemver("1.3.1", "1.3.0"), 1);

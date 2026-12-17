@@ -17,7 +17,8 @@ import { getBridgeDataDir } from "./auth.js";
 export { compareSemver };
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PROJECT_ROOT = path.resolve(MODULE_DIR, "..", "..", "..");
+// 源码位于 src/bridge/，esbuild 产物则位于 dist/，不能越过应用根目录操作上层仓库。
+const PROJECT_ROOT = path.resolve(MODULE_DIR, path.basename(MODULE_DIR) === "dist" ? "../.." : "../../..");
 const DEFAULT_GITHUB_OWNER = "GreenNa717";
 const DEFAULT_GITHUB_REPO = "ChromeAgentBridge";
 const DEFAULT_BRANCH = "main";
@@ -216,6 +217,11 @@ export class UpdateManager {
     let repo = DEFAULT_GITHUB_REPO;
     let isGitRepo = false;
     let dirty = false;
+
+    // 免安装包即使解压在其它 Git 工作区内，也绝不能在那里执行拉取或构建。
+    if (!fs.existsSync(path.join(this.projectRoot, ".git"))) {
+      return { currentVersion, currentCommit, currentCommitShort, branch, owner, repo, isGitRepo, dirty };
+    }
 
     try {
       const headRes = await runCommand("git", ["rev-parse", "HEAD"], {
@@ -549,7 +555,8 @@ export class UpdateManager {
 }
 
 // 支持作为独立 CLI 脚本直接调用（供离线桌面端复用同一份检测/更新逻辑，避免多语言重复实现）
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.basename(process.argv[1]) === "updater.js" &&
+    path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = new Set(process.argv.slice(2));
   const manager = new UpdateManager();
   (async () => {

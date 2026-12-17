@@ -3,6 +3,7 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import wsPkg from "../mcp-server/node_modules/ws/index.js";
 const { WebSocket } = wsPkg;
@@ -15,6 +16,8 @@ import {
   verifyBridgeToken,
 } from "../mcp-server/src/bridge/auth.js";
 import { BridgeHubManager } from "../mcp-server/src/bridge/ws-hub.js";
+import { AgentSession, readBrowserOption } from "../mcp-server/src/bridge/agent-session.js";
+import { detectBrowserBrand } from "../extension/src/background/browser-info.js";
 import { registerStatusTools } from "../mcp-server/src/tools/status-tools.js";
 import { registerTabTools } from "../mcp-server/src/tools/tab-tools.js";
 import { registerInspectTools } from "../mcp-server/src/tools/inspect-tools.js";
@@ -225,7 +228,21 @@ test("Hub/Peer 首帧 WS Auth 拦截、非阻塞 listBrowsers、会话隔离与 
     assert.equal((await peerA.callExtension("snapshot", {})).respondedFrom, "edge");
     assert.equal((await peerB.callExtension("snapshot", {})).respondedFrom, "chrome");
 
-    // 6. 模拟原 Hub 突然退出，验证 Peer 自动竞选晋升为新 Hub（Failover）
+    // 6. 真实 Hub/Peer 路由下，部署指定 Edge 不污染其它会话，单次指定优先；离线不改投。
+    const client = new AgentSession(peerB, readBrowserOption(["--browser=msedge"]));
+    assert.equal((await client.listBrowsers()).defaultBrowserId, "edge");
+    assert.equal((await client.callExtension("snapshot")).respondedFrom, "edge");
+    assert.equal((await client.callExtension("snapshot", { browser: "chrome" })).respondedFrom, "chrome");
+    assert.equal((await client.getFullStatus()).respondedFrom, "edge");
+    assert.equal((await peerB.listBrowsers()).defaultBrowserId, "chrome");
+    const offline = new AgentSession(hub, "edge-2");
+    assert.equal((await offline.listBrowsers()).defaultBrowserId, null);
+    assert.equal((await offline.getFullStatus()).connected, false);
+    await assert.rejects(offline.callExtension("snapshot"), /not connected/);
+    await client.selectBrowser("chrome");
+    assert.equal((await client.callExtension("snapshot")).respondedFrom, "chrome");
+
+    // 7. 模拟原 Hub 突然退出，验证 Peer 自动竞选晋升为新 Hub（Failover）
     try { chromeWs.close(); } catch {}
     try { edgeWs.close(); } catch {}
     await peerB.stop();
@@ -243,4 +260,31 @@ test("Hub/Peer 首帧 WS Auth 拦截、非阻塞 listBrowsers、会话隔离与 
     await peerB?.stop().catch(() => {});
     if (hub) await hub.stop().catch(() => {});
   }
+});
+
+test("优先识别 Edge 的 UA 及精简 UA 下的 Client Hints", async () => {
+  const userAgent = "Windows Chrome/132.0.0.0 Safari/537.36";
+  assert.equal((await detectBrowserBrand({ userAgent })).browser, "chrome");
+  assert.equal((await detectBrowserBrand({ userAgent: userAgent + " Edg/132.0.0.0" })).browser, "edge");
+  const userAgentData = { brands: [{ brand: "Chromium" }, { brand: "Microsoft Edge", version: "132" }] };
+  assert.equal((await detectBrowserBrand({ userAgent, userAgentData })).browser, "edge");
+});
+
+test("Native Messaging --native-host 正确按照 4 字节协议头返回本机 Token 与端口", () => {
+  const reqJson = Buffer.from(JSON.stringify({ action: "get_bridge_config" }), "utf8");
+  const reqHeader = Buffer.alloc(4);
+  reqHeader.writeUInt32LE(reqJson.length, 0);
+  const res = spawnSync(process.execPath, ["mcp-server/src/index.js", "--native-host"], {
+    input: Buffer.concat([reqHeader, reqJson]),
+    encoding: null,
+    timeout: 5000,
+  });
+  assert.equal(res.status, 0);
+  const out = res.stdout;
+  assert.ok(out && out.length > 4, "Native host should output length-prefixed response");
+  const len = out.readUInt32LE(0);
+  const payload = JSON.parse(out.subarray(4, 4 + len).toString("utf8"));
+  assert.equal(payload.ok, true);
+  assert.equal(payload.token, ensureLocalBridgeToken());
+  assert.match(payload.wsUrl, /^ws:\/\/127\.0\.0\.1:\d+$/);
 });

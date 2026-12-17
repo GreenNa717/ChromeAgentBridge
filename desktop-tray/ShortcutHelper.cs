@@ -56,12 +56,29 @@ namespace ChromeAgentBridgeTray
             }
 
             dynamic shell = Activator.CreateInstance(shellType);
-            dynamic shortcut = shell.CreateShortcut(shortcutPath);
-            shortcut.TargetPath = exePath;
-            shortcut.WorkingDirectory = workingDir;
-            shortcut.Description = "ChromeAgentBridge 桌面 Chrome 桥接与守护托盘";
-            shortcut.IconLocation = exePath + ",0";
-            shortcut.Save();
+            // 主入口每次写入；历史位置只更新已经存在、且原先也指向本产品的快捷方式。
+            var paths = new[] {
+                shortcutPath,
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "ChromeAgentBridge.lnk"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "ChromeAgentBridge.lnk"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "ChromeAgentBridge.lnk")
+            };
+            foreach (string link in paths)
+            {
+                if (link != shortcutPath && !File.Exists(link)) continue;
+                dynamic shortcut = shell.CreateShortcut(link);
+                if (link != shortcutPath && !string.Equals(Path.GetFileName((string)shortcut.TargetPath),
+                        "ChromeAgentBridge.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                shortcut.TargetPath = exePath;
+                shortcut.WorkingDirectory = workingDir;
+                shortcut.Description = "ChromeAgentBridge · Edge 等浏览器与 Agent 接入";
+                shortcut.IconLocation = exePath + ",0";
+                if (link == shortcutPath) shortcut.Arguments = "";
+                shortcut.Save();
+                if (!string.Equals((string)shell.CreateShortcut(link).TargetPath, exePath, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("快捷方式回读不一致：" + link);
+            }
+            if (IsAutoStartEnabled()) SetAutoStart(true, exePath);
 
             return shortcutPath;
         }
