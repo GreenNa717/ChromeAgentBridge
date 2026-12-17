@@ -1,6 +1,6 @@
 {
   "name": "chrome-agent-bridge",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "description": "ChromeAgentBridge：Edge 等多浏览器桌面客户端、MCP 桥接与 Agent 部署",
   "type": "module",

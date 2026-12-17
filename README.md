@@ -29,6 +29,12 @@ node mcp-server/index.js --browser=edge --call chrome_list_tabs
 
 首次调用前建议让客户端在托盘运行。单次命令不保留会话选择，可指定 `--browser=edge-2` 等精确实例 ID；`--daemon` 是守护模式，不是给 MCP 客户端填写的参数。
 
+### Firefox / Camoucat 显示服务在线，但扩展未连接
+
+如果旧版扩展一直显示「自动连接中」，升级到 1.4.1 后请在 `about:debugging#/runtime/this-firefox` 找到 **ChromeAgentBridge → 重新加载**，或重新临时载入 `dist/firefox-extension/manifest.json`。仅点「立即重连」不会重新读取清单。再让 Antigravity 调用 `chrome_list_browsers`，此类浏览器的路由名称为 `firefox`，无需重装 MCP。
+
+原因：Gecko 的 [MV3 默认安全策略](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_Security_Policy)可能将本机 WebSocket 自动升级为 TLS，造成 1015 握手失败。新版仅在 Firefox 扩展页面为本机回环地址指定连接规则，不更改浏览器或网站的全局安全设置。
+
 ## 功能概览
 
 通过 **本地 WebSocket MCP 后端 (`mcp-server/`)**、**通用浏览器扩展 (`extension/` 与 `dist/firefox-extension/`)** 与 **轻量级 Windows 托盘程序 (`desktop-tray/` → `dist/ChromeAgentBridge.exe`)** 直连你的日常桌面浏览器（**Chrome / Microsoft Edge / Brave / Opera / Vivaldi / Firefox**）：

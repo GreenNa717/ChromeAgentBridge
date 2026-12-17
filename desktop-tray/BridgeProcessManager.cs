@@ -617,12 +617,12 @@ namespace ChromeAgentBridgeTray
             try
             {
                 string pkgPath = Path.Combine(_projectRoot, "package.json");
-                if (!File.Exists(pkgPath)) return "1.4.0";
+                if (!File.Exists(pkgPath)) return "1.4.1";
                 string text = File.ReadAllText(pkgPath, Encoding.UTF8);
                 var map = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text);
                 if (map != null)
                 {
-                    string ver = GetString(map, "version", "1.4.0");
+                    string ver = GetString(map, "version", "1.4.1");
                     if (!string.IsNullOrEmpty(ver)) return ver;
                 }
             }
@@ -630,7 +630,7 @@ namespace ChromeAgentBridgeTray
             {
                 // 忽略异常
             }
-            return "1.4.0";
+            return "1.4.1";
         }
 
         private static bool GetBool(Dictionary<string, object> map, string key)

@@ -236,6 +236,11 @@ button.active-choice {
   gap: var(--space-sm);
 }
 
+/* 本地在线但扩展掉线时，允许直接加载磁盘上的新版清单。 */
+#reloadExtensionBtn {
+  grid-column: 1 / -1;
+}
+
 .update-actions {
   display: flex;
   flex-wrap: wrap;

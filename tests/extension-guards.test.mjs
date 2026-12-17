@@ -6,6 +6,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { build } from "esbuild";
+import { readFileSync } from "node:fs";
+import { createFirefoxManifest } from "../scripts/firefox-manifest.mjs";
+
+/** 防止 Gecko 再次把本机 WS 隐式升级为 TLS，同时保证远端不能作为桥接目标。 */
+test("Firefox MV3 保留回环明文 WebSocket 和本机配对，不放开远程 WS 或远程脚本", () => {
+  const original = JSON.parse(readFileSync(new URL("../extension/manifest.json", import.meta.url), "utf8"));
+  const manifest = createFirefoxManifest(original);
+  const policy = manifest.content_security_policy.extension_pages;
+  const sources = policy.split(";").map((s) => s.trim()).find((s) => s.startsWith("connect-src "));
+  assert.doesNotMatch(policy, /upgrade-insecure-requests|unsafe-inline|unsafe-eval/);
+  assert.match(policy, /script-src 'self';/);
+  assert.deepEqual(sources.split(/\s+/).filter((s) => s.startsWith("ws")), ["ws://127.0.0.1:*", "ws://localhost:*"]);
+  assert.ok(sources.includes("http://127.0.0.1:*"));
+  assert.ok(manifest.permissions.includes("nativeMessaging"));
+  assert.equal(manifest.browser_specific_settings.gecko.id, "chrome-agent-bridge@local");
+  assert.equal(original.content_security_policy, undefined);
+});
 
 /** 构建扩展测试所需的最小 chrome API 桩对象（含 webNavigation 与 debugger 模拟） */
 function createChromeTestHarness() {

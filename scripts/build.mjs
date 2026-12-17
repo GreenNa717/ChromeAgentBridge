@@ -18,6 +18,7 @@ import { ensureLocalBridgeToken } from "../mcp-server/src/bridge/auth.js";
 import { registerNativeMessagingHosts, readLocalTrayConfig } from "../mcp-server/src/bridge/native-host.js";
 import { pauseClient, resumeClient } from "./client-process.mjs";
 import { packageClient } from "./package-client.mjs";
+import { createFirefoxManifest } from "./firefox-manifest.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -133,23 +134,7 @@ function buildFirefoxExtensionPackage() {
   );
 
   const rawManifest = JSON.parse(fs.readFileSync(path.join(srcExtDir, "manifest.json"), "utf8"));
-  const { key: _chromiumKey, ...restManifest } = rawManifest;
-  const ffPermissions = (rawManifest.permissions || []).filter(
-    (p) => p !== "debugger" && p !== "tabGroups"
-  );
-  const ffManifest = {
-    ...restManifest,
-    permissions: ffPermissions,
-    background: {
-      page: "background.html",
-    },
-    browser_specific_settings: {
-      gecko: {
-        id: "chrome-agent-bridge@local",
-        strict_min_version: "112.0",
-      },
-    },
-  };
+  const ffManifest = createFirefoxManifest(rawManifest);
   fs.writeFileSync(
     path.join(outDir, "manifest.json"),
     JSON.stringify(ffManifest, null, 2) + "\n",

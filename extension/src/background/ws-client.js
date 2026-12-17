@@ -442,6 +442,21 @@ export class BridgeWsClient {
           return;
         }
 
+        // Gecko 报 1015 表示 TLS 握手失败，并不表示 Native Host 探测不到本机服务。
+        // 单独提示协议错误，不让「恢复操控」或反复重试掩盖真正的离线原因。
+        if (ev?.code === 1015) {
+          this.cleanupSocket();
+          runtimeState.connectionStatus = "tls_error";
+          runtimeState.hubReachable = Boolean(nativeCfg?.hubReachable && nativeCfg.wsUrl === targetUrl.origin);
+          runtimeState.hudState = "error";
+          runtimeState.hudMessage = targetUrl.protocol === "ws:"
+            ? "连接被升级为 TLS（1015），请重新加载最新版扩展。"
+            : "TLS 握手失败（1015），请检查服务地址和证书。";
+          this.scheduleReconnect(15000);
+          await persistAndBroadcastState();
+          return;
+        }
+
         runtimeState.hubReachable = false;
         runtimeState.connectionStatus = "waiting_hub";
         if (wasConnected || !runtimeState.hudMessage.includes("等待")) {

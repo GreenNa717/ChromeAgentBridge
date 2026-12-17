@@ -18,6 +18,7 @@ class PopupController {
     this.hudBtn = document.getElementById("hudBtn");
     this.testHudBtn = document.getElementById("testHudBtn");
     this.reconnectBtn = document.getElementById("reconnectBtn");
+    this.reloadExtensionBtn = document.getElementById("reloadExtensionBtn");
     this.clearLogsBtn = document.getElementById("clearLogsBtn");
     this.customAccentInput = document.getElementById("customAccentInput");
     this.protectedDomainsInput = document.getElementById("protectedDomainsInput");
@@ -76,6 +77,11 @@ class PopupController {
       );
     }
 
+    // 暂停/恢复开关与网络连接无关；出现握手错误时优先展示传输层状态。
+    const tlsFailure = !state.connected && state.connectionStatus === "tls_error";
+    if (this.reloadExtensionBtn) {
+      this.reloadExtensionBtn.hidden = state.connected || (!tlsFailure && !state.hubReachable);
+    }
     if (state.paused) {
       this.dotEl.className = "dot paused";
       this.badgeTextEl.textContent = "已暂停操控";
@@ -88,8 +94,7 @@ class PopupController {
       this.pauseBtn.className = "warn";
     } else {
       this.dotEl.className = "dot";
-      this.badgeTextEl.textContent =
-        state.connectionStatus === "waiting_hub" ? "等待本地服务" : "自动连接中";
+      this.badgeTextEl.textContent = state.connectionStatus === "waiting_hub" ? "等待本地服务" : "自动连接中";
       this.pauseBtn.textContent = "暂停操控";
       this.pauseBtn.className = "warn";
     }
@@ -117,7 +122,10 @@ class PopupController {
       }
     }
 
-    this.statusMsgEl.textContent = state.hudMessage || "待命";
+    if (tlsFailure) this.badgeTextEl.textContent = "TLS 握手失败 · 1015";
+    this.statusMsgEl.textContent = !state.connected && state.hubReachable && state.connectionStatus === "connecting"
+      ? "本地服务在线，正在建立浏览器连接…"
+      : state.hudMessage || "待命";
     this.hudBtn.textContent = state.hudVisible === false ? "显示状态栏" : "隐藏状态栏";
 
     this.autoUpdateEnabled = state.autoUpdateEnabled !== false;
@@ -268,6 +276,13 @@ class PopupController {
       });
     }
 
+    // 重连只重建 Socket；更新 Firefox 清单则需要真正重载扩展。此操作不依赖 Hub 通道。
+    this.reloadExtensionBtn?.addEventListener("click", () => {
+      this.sendMessage({ type: "popup_reload_extension", refreshTabs: false }, (res) => {
+        this.statusMsgEl.textContent = res?.ok ? "正在重新加载扩展…" : "请在浏览器的扩展管理页重新加载。";
+      });
+    });
+
     this.clearLogsBtn.addEventListener("click", () => {
       this.sendMessage({ type: "hud_clear_logs" }, (s) => this.render(s));
     });
@@ -293,7 +308,7 @@ class PopupController {
       this.dismissUpdateBtn.addEventListener("click", () => {
         this.applyUpdateBtn.hidden = true;
         this.dismissUpdateBtn.hidden = true;
-        const ver = chrome.runtime.getManifest?.().version || "1.4.0";
+        const ver = chrome.runtime.getManifest?.().version || "1.4.1";
         this.updateStatusTextEl.textContent = `已跳过提示（当前 v${ver}）`;
       });
     }
@@ -323,7 +338,7 @@ class PopupController {
 
   async checkForUpdates(force = false) {
     if (!this.updateStatusTextEl) return;
-    const localVer = chrome.runtime.getManifest?.().version || "1.4.0";
+    const localVer = chrome.runtime.getManifest?.().version || "1.4.1";
     if (force) {
       this.updateStatusTextEl.textContent = `当前 v${localVer} · 正在检查更新...`;
     }
@@ -401,7 +416,7 @@ class PopupController {
       }
       if (this.dismissUpdateBtn) this.dismissUpdateBtn.hidden = false;
     } else {
-      this.updateStatusTextEl.textContent = info.reason || `已是最新版本 (v${info.currentVersion || "1.4.0"})`;
+      this.updateStatusTextEl.textContent = info.reason || `已是最新版本 (v${info.currentVersion || "1.4.1"})`;
       if (this.applyUpdateBtn) this.applyUpdateBtn.hidden = true;
       if (this.dismissUpdateBtn) this.dismissUpdateBtn.hidden = true;
     }

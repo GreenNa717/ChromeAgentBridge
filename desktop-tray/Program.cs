@@ -7,8 +7,8 @@ using System.Windows.Forms;
 // 资源管理器和启动入口都可直接核对实际客户端版本。
 [assembly: System.Reflection.AssemblyTitle("ChromeAgentBridge")]
 [assembly: System.Reflection.AssemblyProduct("ChromeAgentBridge")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
 
 namespace ChromeAgentBridgeTray
 {

@@ -20,5 +20,5 @@ export const BRIDGE_CONFIG = {
   /** MCP 服务注册名称 */
   serverName: "chrome-agent-bridge",
   /** MCP 服务版本号 */
-  serverVersion: "1.4.0",
+  serverVersion: "1.4.1",
 };
