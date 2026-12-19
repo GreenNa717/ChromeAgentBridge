@@ -82,7 +82,8 @@ ChromeAgentBridge/
 ├─ desktop-tray/              # Windows 客户端、浏览器引导与托盘（C# WinForms）
 ├─ client/                    # Agent 适配器目录、独立配置读写与部署命令，编译到 mcp-server/dist/deploy.js
 ├─ shared/                    # 前后端共享工具（Semver 比对、回环 URL 校验与高风险关键词/代码模式规则）
-├─ cua/                       # 可选的 trycua/cua 子模块，仅用于对比测试
+├─ cua/                       # 可选的 trycua/cua 子模块，锁定上游原版
+├─ cua-fast/                  # Windows Cua Driver 性能补丁、独立构建与实测
 ├─ tests/                     # 基于 node:test 的自动化回归测试套（auth/hub/failover/guards/snapshot-dom/updater）
 └─ scripts/                   # 一键编译、客户端进程管理与带 Node 运行时的免安装打包
 ```
@@ -147,7 +148,9 @@ ChromeAgentBridge/
 
 ## 构建与使用
 
-构建和运行 ChromeAgentBridge 不依赖 [Cua](https://github.com/trycua/cua)。如需对比测试，可按以下方式拉取项目锁定的 Cua 版本：
+### 可选：Cua Fast 桌面驱动（Windows x64）
+
+ChromeAgentBridge 的浏览器直连不依赖 [Cua](https://github.com/trycua/cua)。桌面任务可另用 Cua Fast，它是单独编译的原生驱动，不会替换 Codex 内置工具，也不会改变浏览器默认路由。先拉取本项目锁定的 Cua 源码：
 
 ```bash
 # 新克隆项目时一并拉取
@@ -156,6 +159,26 @@ git clone --recurse-submodules https://github.com/GreenNa717/ChromeAgentBridge.g
 # 已克隆项目时，在项目根目录执行
 git submodule update --init --recursive -- cua
 ```
+
+在带有 Rust MSVC 工具链、Windows SDK、MSVC x64 Spectre 缓解库的开发者终端中运行：
+
+```powershell
+npm run cua:build
+# 需要对比原版时，改用以下命令构建两版、运行 Rust 测试并实测
+npm --prefix mcp-server ci
+npm run cua:build -- --baseline --test
+npm run cua:bench
+```
+
+补丁只应用到临时副本，子模块保留原样。将 MCP 客户端的命令设为 `dist/cua-fast/cua-driver.exe` 的**绝对路径**，参数为 `["mcp", "--direct"]`，使用 stdio 长连接，不要每一步都启动一次进程。移除此配置即可停用。
+
+- **窗口稳定**：用 `get_window_state` 指定 `pid`、`window_id`、`tree_format:"elements"` 和 `include_screenshot:false`。一次取到控件令牌，再用 `run_steps` 顺序操作，在末尾 `observe:{}`。选择提交、切换窗口或重排控件前分批，不能复用已失效的令牌。
+- **界面变化**：在同一步写 `wait_for` 和按名称定位的动作，精确窗口命中时只遍历一次。用 `expect` 检查结果，不必靠固定休眠。首次重试从 16 ms 起，逐步退回 100 ms。失败会停止，已执行的动作不自动重放。
+- **需要看图**：默认仅在控件树不可用、降级或截断等情况下截图；涉及画布、布局、像素坐标时传 `include_screenshot:true` 获取新图。批处理中间不等待虚拟光标动画，单步和 `run_steps` 末步保留原行为。设置 `CUA_DRIVER_BATCH_PACING=full` 可恢复逐步等待动画。
+
+测速使用独立的屏幕外 WinForms 窗口，按名称等待写入与预定位令牌写入各测 12 个输入框。两版分别预热后取三轮中位数，每轮从窗口独立回读。计时包含本地 MCP 往返和末尾观测，预定位组还包含首次扫描；不包含模型思考、网络和应用加载时间。
+
+### 浏览器扩展与桥接客户端
 
 > 仓库已将编译产物（`dist/`、`extension/dist/`、`mcp-server/dist/`）与本机随机鉴权文件移出 Git 跟踪，首次克隆或拉取后请先安装依赖并构建一次。
 

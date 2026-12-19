@@ -1,0 +1,610 @@
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools.rs
+index 31e556c..497ef06 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools.rs
+@@ -865,6 +865,8 @@ async fn run_step(
+         };
+     }
+
++    // 同一步的等待与定位之间没有输入，命中时可省去一次原生控件树遍历。
++    let mut ready = None;
+     if let Some(check) = &step.wait_for {
+         match locator.check(check, context).await {
+             Ok(checked) => {
+@@ -883,6 +885,7 @@ async fn run_step(
+                     checked.waited.as_millis(),
+                     check.describe()
+                 ));
++                ready = Some(checked);
+             }
+             Err(miss) => {
+                 if let Some(window) = &miss.window {
+@@ -921,7 +924,14 @@ async fn run_step(
+                 action: Some(tool),
+                 ..element
+             };
+-            match locator.find(&window_spec, &element, find_timeout).await {
++            let found = match ready
++                .take()
++                .and_then(|check| check.target(&window_spec, &element))
++            {
++                Some(found) => Ok(found),
++                None => locator.find(&window_spec, &element, find_timeout).await,
++            };
++            match found {
+                 Ok(found) => {
+                     let object = args.as_object_mut().expect("object");
+                     object.insert("pid".into(), json!(found.window.pid));
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/locate.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/locate.rs
+index 518e886..616cf23 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/locate.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/locate.rs
+@@ -54,6 +54,18 @@ pub(crate) const DEFAULT_EXPECT_TIMEOUT_MS: u64 = 2_000;
+ /// Longest wait any single check may ask for.
+ pub(crate) const MAX_CHECK_TIMEOUT_MS: u64 = 10_000;
+ use crate::expectation::STATE_POLL_INTERVAL as POLL_INTERVAL;
++
++/// 刚切换的界面先按帧探测；慢窗口和长等待回到原有频率，避免持续空转。
++fn next_poll(elapsed: Duration) -> Duration {
++    let ms = match elapsed.as_millis() {
++        0..=31 => 16,
++        32..=63 => 32,
++        64..=127 => 64,
++        _ => return POLL_INTERVAL,
++    };
++    Duration::from_millis(ms).min(POLL_INTERVAL)
++}
++
+ const CANDIDATES_SHOWN: usize = 5;
+ /// Most windows of one app a lookup reads per poll.
+ const MAX_WINDOWS_SEARCHED: usize = 4;
+@@ -375,6 +387,7 @@ impl Window {
+ }
+
+ /// One accessibility read of a window.
++#[derive(Debug)]
+ pub(crate) struct Read {
+     pub window: Window,
+     pub elements: Vec<Value>,
+@@ -437,11 +450,26 @@ impl Miss {
+ }
+
+ /// Outcome of a satisfied check.
+-#[derive(Clone, Debug)]
++#[derive(Debug)]
+ pub(crate) struct Checked {
+     pub window: Option<Window>,
+     pub observed: Option<String>,
+     pub waited: Duration,
++    /// 仅交给当前步骤紧随其后的定位；不能跨输入或不同窗口复用令牌。
++    read: Option<Read>,
++}
++
++impl Checked {
++    /// 只用精确窗口中刚满足条件的读数。仍走原有唯一性、角色和可操作性校验。
++    pub(super) fn target(&self, spec: &WindowSpec, element: &ElementSpec) -> Option<Found> {
++        let read = self.read.as_ref()?;
++        if spec.exact()? != (read.window.pid, read.window.window_id) {
++            return None;
++        }
++        pick(read, element)
++            .ok()
++            .filter(|found| found.token().is_some())
++    }
+ }
+
+ /// Window and element lookup through the registry.
+@@ -712,7 +740,7 @@ impl<'a> Locator<'a> {
+                     .await;
+             }
+         }
+-        let state = self
++        let mut state = self
+             .call(
+                 "get_window_state",
+                 json!({
+@@ -724,16 +752,15 @@ impl<'a> Locator<'a> {
+             )
+             .await
+             .map_err(|error| Miss::new("read_failed", error).in_window(window))?;
+-        let elements = state
+-            .get("elements")
+-            .and_then(Value::as_array)
+-            .cloned()
+-            .unwrap_or_default();
+-        let markdown = state
+-            .get("tree_markdown")
+-            .and_then(Value::as_str)
+-            .unwrap_or_default()
+-            .to_owned();
++        // 消费本次响应，避免每次轮询深拷贝整个控件数组和文本树。
++        let elements = match state.get_mut("elements").map(Value::take) {
++            Some(Value::Array(elements)) => elements,
++            _ => Vec::new(),
++        };
++        let markdown = match state.get_mut("tree_markdown").map(Value::take) {
++            Some(Value::String(markdown)) => markdown,
++            _ => String::new(),
++        };
+         Ok(Read {
+             window: window.clone(),
+             elements,
+@@ -756,7 +783,8 @@ impl<'a> Locator<'a> {
+                 Ok(found) => return Ok(found),
+                 Err(miss) if !miss.worth_waiting() => return Err(miss),
+                 Err(miss) => {
+-                    if Instant::now() + POLL_INTERVAL > deadline {
++                    let delay = next_poll(started.elapsed());
++                    if Instant::now() + delay > deadline {
+                         let waited = started.elapsed().as_millis();
+                         let mut miss = miss;
+                         if waited > 0 {
+@@ -764,7 +792,7 @@ impl<'a> Locator<'a> {
+                         }
+                         return Err(miss);
+                     }
+-                    tokio::time::sleep(POLL_INTERVAL).await;
++                    tokio::time::sleep(delay).await;
+                 }
+             }
+         }
+@@ -816,6 +844,7 @@ impl<'a> Locator<'a> {
+                 if check.gone && matches!(miss.code, "window_not_found" | "app_not_found") =>
+             {
+                 return Ok(Checked {
++                    read: None,
+                     window: None,
+                     observed: Some(format!("{} is closed", spec.describe())),
+                     waited: started.elapsed(),
+@@ -835,6 +864,7 @@ impl<'a> Locator<'a> {
+             match evaluate(check, &read) {
+                 Ok(observed) if !check.gone => {
+                     return Ok(Checked {
++                        read: Some(read),
+                         window: Some(window.clone()),
+                         observed,
+                         waited: started.elapsed(),
+@@ -852,6 +882,7 @@ impl<'a> Locator<'a> {
+         }
+         match best_miss {
+             None => Ok(Checked {
++                read: None,
+                 window: windows.first().cloned(),
+                 observed: None,
+                 waited: started.elapsed(),
+@@ -884,7 +915,8 @@ impl<'a> Locator<'a> {
+                 Ok(checked) => return Ok(checked),
+                 Err(miss) if !miss.worth_waiting() => return Err(miss),
+                 Err(miss) => {
+-                    if Instant::now() + POLL_INTERVAL > deadline {
++                    let delay = next_poll(started.elapsed());
++                    if Instant::now() + delay > deadline {
+                         let mut miss = miss;
+                         miss.message = format!(
+                             "{} (checked for {} ms)",
+@@ -893,7 +925,7 @@ impl<'a> Locator<'a> {
+                         );
+                         return Err(miss);
+                     }
+-                    tokio::time::sleep(POLL_INTERVAL).await;
++                    tokio::time::sleep(delay).await;
+                 }
+             }
+         }
+@@ -1575,6 +1607,14 @@ fn role_matches(wanted: &str, actual: &str) -> bool {
+ mod tests {
+     use super::*;
+
++    /// 快速首轮不替代超时预算，长等待退回普通轮询。
++    #[test]
++    fn fast_poll_backs_off_to_the_original_interval() {
++        let delays =
++            [0, 32, 64, 128, 500].map(|ms| next_poll(Duration::from_millis(ms)).as_millis());
++        assert_eq!(delays, [16, 32, 64, 100, 100]);
++    }
++
+     fn read(elements: Vec<Value>, markdown: &str) -> Read {
+         Read {
+             window: Window {
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs
+index a7ca6fc..fc99fcf 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs
+@@ -238,6 +238,43 @@ fn text(result: &ToolResult) -> String {
+         .join("\n")
+ }
+
++/// 每次输入后必须重新读取；同一步在精确窗口等待成功后则只读一次。
++#[tokio::test]
++async fn fast_wait_and_action_share_only_the_current_window_read() {
++    let harness = Harness::new();
++    let result = harness
++        .run(json!({
++            "pid": 42, "window_id": 7,
++            "steps": [
++                {"wait_for": {"name":"Email"}, "set_value":{"name":"Email", "value":"Ada"}},
++                {"wait_for": {"name":"Email","value":"Ada"}, "click":{"name":"Next"}},
++                {"wait_for": {"name":"Back"}, "click":{"name":"Back"}}
++            ]
++        }))
++        .await;
++    assert_ne!(result.is_error, Some(true), "{}", text(&result));
++    let reads = harness.calls("get_window_state");
++    assert_eq!(reads.len(), 3);
++    assert!(reads.iter().all(|args| args["include_screenshot"] == false));
++    assert!(harness.ui.lock().unwrap().dialog_open);
++}
++
++/// 等待目标和动作窗口不同时，即使标签相同也不能拿错令牌。
++#[tokio::test]
++async fn fast_wait_never_reuses_a_different_window() {
++    let harness = Harness::new();
++    let result = harness
++        .run(json!({"steps":[{
++            "wait_for":{"pid":42, "window_id":7, "name":"Email"},
++            "click":{"pid":42, "window_id":8, "name":"Email"}, "timeout_ms":0
++        }]}))
++        .await;
++    let report = result.structured_content.unwrap();
++    assert_eq!(report["steps"][0]["code"], "not_found");
++    assert_eq!(harness.calls("get_window_state").len(), 2);
++    assert!(harness.calls("click").is_empty());
++}
++
+ #[tokio::test]
+ async fn one_batch_crosses_screens_by_name() {
+     let harness = Harness::new();
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs b/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs
+index 98bb2e7..c58f2dd 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs
+@@ -507,8 +507,15 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
+     // Install the keyed oneshot sender BEFORE issuing MoveTo, so the render
+     // thread's arrival-fire can never lose a race against an immediate
+     // path-end (e.g. zero-length glide).
+-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+-    arrival_register(key.clone(), tx);
++    // 批次中间只发送视觉指令，不把渲染线程的帧率变成输入吞吐上限。
++    // 不创建无人消费的到达通知。单步、收尾步骤和 full 模式保持原语义。
++    let rx = (cua_driver_core::step_pacing::current()
++        == cua_driver_core::step_pacing::StepPacing::Single)
++        .then(|| {
++            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
++            arrival_register(key.clone(), tx);
++            rx
++        });
+
+     send_command(
+         key,
+@@ -522,7 +529,9 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
+         },
+     );
+
+-    let _ = rx.await;
++    if let Some(rx) = rx {
++        let _ = rx.await;
++    }
+ }
+
+ /// Spin up the overlay on a dedicated thread (STA for Win32 message loop).
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
+index 78ce893..1aadcd9 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
+@@ -340,10 +340,15 @@ pub(crate) async fn overlay_glide_to_target(key: &str, sx: f64, sy: f64, target:
+                 target,
+             },
+         );
+-        tokio::time::sleep(std::time::Duration::from_millis(
+-            motion.glide_duration_ms as u64,
+-        ))
+-        .await;
++        // 固定时长的虚拟光标与变速路径遵循同一批处理规则；不改真实拖拽时长。
++        if cua_driver_core::step_pacing::current()
++            == cua_driver_core::step_pacing::StepPacing::Single
++        {
++            tokio::time::sleep(std::time::Duration::from_millis(
++                motion.glide_duration_ms as u64,
++            ))
++            .await;
++        }
+         return;
+     }
+     crate::overlay::animate_cursor_to_target(key.to_owned(), sx, sy, target).await;
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
+index 8840d9b..45962a8 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
+@@ -257,6 +257,26 @@ const UIA_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_m
+ /// Deadline for the window capture, separate from the walk budget.
+ const UIA_SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
++/// 快速版优先使用可操作的原生控件。明确的图像参数或不可靠的控件树需要新图；
++/// 绝不复用旧像素，也不覆盖调用方的显式禁用（指定输出文件仍遵循上游语义）。
++fn needs_image(args: &Value, reliable_controls: bool) -> bool {
++    if args
++        .get("screenshot_out_file")
++        .and_then(Value::as_str)
++        .is_some()
++    {
++        return true;
++    }
++    args.get("include_screenshot")
++        .and_then(Value::as_bool)
++        .unwrap_or_else(|| {
++            !reliable_controls
++                || args.get("max_image_dimension").is_some()
++                || args.get("max_dimension").is_some()
++                || args.get("include_accessibility_tree") == Some(&Value::Bool(false))
++        })
++}
++
+ #[async_trait]
+ impl Tool for GetWindowStateTool {
+     fn def(&self) -> &ToolDef {
+@@ -309,11 +329,10 @@ impl Tool for GetWindowStateTool {
+                 unprojected walked snapshot; `returned_element_count` reports the projection. \
+                 `elements_complete` describes the underlying walk and is unaffected by query \
+                 projection.\n\n\
+-                Always returns BOTH the element tree AND a screenshot — ground on both \
+-                and cross-check (the tree lies on some surfaces). Choose the modality at \
+-                ACTION time: an element ax action (element_token → \
+-                accessibility rung) or an element px action (x,y → pixel rung off this \
+-                screenshot). capture_mode is deprecated and ignored.\n\n\
++                Fast mode: prefer element_token and run_steps. A usable UIA tree skips the \
++                screenshot by default. For canvas, layout checks or pixel actions always \
++                request include_screenshot:true and ground on the fresh image. \
++                capture_mode is deprecated and ignored.\n\n\
+                 The mirror image: pass `include_accessibility_tree:false` to SKIP the \
+                 UIA walk entirely and return just the screenshot plus window metadata \
+                 (window_bounds, app_name, window_title) — the capture-only path for a \
+@@ -353,7 +372,7 @@ impl Tool for GetWindowStateTool {
+                 "window_id":{"type":"integer","description":"HWND of the target window. Must belong to `pid`. Enumerate via `list_windows` or read from `launch_app`'s `windows` array."},
+                 "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
+                 "include_accessibility_tree":{"type":"boolean","description":"Default true — walk the UIA tree and return it (per `tree_format`) alongside the screenshot. Set false to SKIP the UIA walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title) — the capture-only path for a live window preview / picture-in-picture. Mirrors include_screenshot. Setting BOTH include_accessibility_tree:false AND include_screenshot:false is an error (nothing to return)."},
+-                "include_screenshot":{"type":"boolean","description":"Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action)."},
++                "include_screenshot":{"type":"boolean","description":"Omit for automatic capture when the UIA tree is insufficient. True forces a fresh image for visual work. False requests only the tree."},
+                 "screenshot_out_file":{"type":"string","description":"When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
+                 "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count; elements_complete continues to describe the underlying unprojected walk. A query that matches nothing says `0 of N elements match`."},
+                 "max_elements":{"type":"integer","minimum":1,"description":"Cap on the total number of UIA nodes walked. Truncates depth-first; markdown and structured elements truncate together. Default 250, or the saved get_window_state.max_elements (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window. With query it caps the rows that match instead (default 5 000): rows that do not match cost nothing, and timeout_ms bounds the search."},
+@@ -420,10 +439,18 @@ impl Tool for GetWindowStateTool {
+             window.height,
+         ));
+         let app_name = tokio::task::spawn_blocking(move || {
+-            crate::win32::list_processes()
+-                .into_iter()
+-                .find(|p| p.pid == pid)
+-                .map(|p| p.name)
++            // 已校验 HWND 归属，直接查询目标进程。仅在不可读时回退到进程表。
++            crate::history::process_executable_path(pid)
++                .and_then(|path| {
++                    path.file_name()
++                        .map(|name| name.to_string_lossy().into_owned())
++                })
++                .or_else(|| {
++                    crate::win32::list_processes()
++                        .into_iter()
++                        .find(|p| p.pid == pid)
++                        .map(|p| p.name)
++                })
+         })
+         .await
+         .ok()
+@@ -457,20 +484,13 @@ impl Tool for GetWindowStateTool {
+             }
+             .resolve()
+         };
+-        // `capture_mode` is DEPRECATED and ignored — get_window_state always
+-        // returns BOTH the UIA tree and a screenshot now, so the agent grounds on
+-        // both and cross-checks (the UIA tree lies often enough that a grounding
+-        // screenshot should always be present). The modality is chosen at action
+-        // time: an element ax action (element_index) or an element px action (x,y).
+-        // We don't read the arg; it stays in the schema only so old callers don't
+-        // trip additionalProperties:false.
++        // 兼容旧的 capture_mode 参数，实际截图决策在 UIA 遍历之后做。
+         let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
+             Ok(view) => view,
+             Err(refusal) => return refusal,
+         };
+         let query = args.opt_str("query");
+         let session_id = args.opt_str("_session_id");
+-        let screenshot_out_file = args.opt_str("screenshot_out_file");
+         // `display_only` is the public form of the internal observation-only
+         // read: pixels for a preview, with no snapshot or capture change.
+         let observation_only = display_only
+@@ -487,14 +507,6 @@ impl Tool for GetWindowStateTool {
+             .unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
+         let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
+
+-        // Always walk the UIA tree. The screenshot is returned by DEFAULT — the
+-        // grounding frame the agent cross-checks the (sometimes-lying) tree
+-        // against — but `include_screenshot:false` opts out of the grab entirely
+-        // (tree only: the cheap path for re-indexing before an element ax action).
+-        // `screenshot_out_file` still forces a capture to disk regardless. With
+-        // `screenshot_out_file` the bytes go to disk and the path is surfaced
+-        // instead of embedding base64; otherwise the base64 PNG is embedded.
+-        let include_screenshot = args.get("include_screenshot").and_then(|v| v.as_bool());
+         // `include_accessibility_tree` (default true) mirrors include_screenshot:
+         // set false to SKIP the UIA walk and return just the screenshot + window
+         // metadata (the capture-only / preview path).
+@@ -502,8 +514,7 @@ impl Tool for GetWindowStateTool {
+             .get("include_accessibility_tree")
+             .and_then(|v| v.as_bool())
+             != Some(false);
+-        let do_shot = include_screenshot != Some(false) || screenshot_out_file.is_some();
+-        if !do_tree && !do_shot {
++        if !do_tree && !needs_image(&args, false) {
+             return ToolResult::error(
+                 "Nothing to return: both include_accessibility_tree:false and \
+                  include_screenshot:false. Set at least one to true, or pass \
+@@ -513,7 +524,7 @@ impl Tool for GetWindowStateTool {
+
+         let state = self.state.clone();
+         let q = query.clone();
+-        let out_file = screenshot_out_file.clone();
++        let out_file = args.opt_str("screenshot_out_file");
+         // The tree walk runs under `timeout_ms`. UIA's bulk BuildUpdatedCache
+         // cannot be interrupted (Chrome's provider can block indefinitely on
+         // property reads), so when the walk task itself outlives the budget
+@@ -567,7 +578,14 @@ impl Tool for GetWindowStateTool {
+         } else {
+             None
+         };
+-        let blocking = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
++        // UIA 超时、截断、降级到 MSAA 或没有可操作控件时，保留视觉回退。
++        let reliable = tree_result.as_ref().is_some_and(|(tree, _, walk)| {
++            walk.stop.is_none()
++                && tree.nodes.iter().any(|node| node.element_index.is_some())
++                && !tree.nodes.iter().any(|node| node.msaa_role.is_some())
++        });
++        let do_shot = needs_image(&args, reliable);
++        let capture = move || -> anyhow::Result<_> {
+             // Capture screenshot AND any error message so the response can
+             // surface *why* there's no image (the iconic-window guard from
+             // #1973 / PR #1974 is the load-bearing case: minimized windows
+@@ -575,37 +593,34 @@ impl Tool for GetWindowStateTool {
+             // to call `bring_to_front` instead of retrying).
+             // The previous `Err(_) => None` silently dropped the error and
+             // upstream agents saw an empty response with no signal.
+-            let (screenshot, screenshot_err) = if do_shot {
+-                match crate::capture::screenshot_window_bytes(hwnd) {
+-                    Ok(raw) => {
+-                        let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
+-                        let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
+-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+-                        // `screenshot_out_file` set (any mode) → write to disk and
+-                        // surface the path, never embed bytes. Otherwise (vision,
+-                        // no out_file) → embed base64.
+-                        if let Some(ref path) = out_file {
+-                            std::fs::write(path, &png)?;
+-                            (
+-                                Some((None, Some(path.clone()), w, h, native_w, native_h, png)),
+-                                None,
+-                            )
+-                        } else {
+-                            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+-                            (
+-                                Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
+-                                None,
+-                            )
+-                        }
++            let (screenshot, screenshot_err) = match crate::capture::screenshot_window_bytes(hwnd) {
++                Ok(raw) => {
++                    let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
++                    let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
++                    let (w, h) = crate::capture::png_dimensions_pub(&png)?;
++                    // `screenshot_out_file` set (any mode) → write to disk and
++                    // surface the path, never embed bytes. Otherwise (vision,
++                    // no out_file) → embed base64.
++                    if let Some(ref path) = out_file {
++                        std::fs::write(path, &png)?;
++                        (
++                            Some((None, Some(path.clone()), w, h, native_w, native_h, png)),
++                            None,
++                        )
++                    } else {
++                        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
++                        (
++                            Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
++                            None,
++                        )
+                     }
+-                    Err(e) => (None, Some(format!("{e}"))),
+                 }
+-            } else {
+-                (None, None)
++                Err(e) => (None, Some(format!("{e}"))),
+             };
+             Ok((screenshot, screenshot_err))
+-        });
+-        let result: anyhow::Result<_> =
++        };
++        let result: anyhow::Result<_> = if do_shot {
++            let blocking = tokio::task::spawn_blocking(capture);
+             match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, blocking).await {
+                 Ok(join_result) => join_result
+                     .map_err(|e| anyhow::anyhow!("task panic: {e}"))
+@@ -617,7 +632,10 @@ impl Tool for GetWindowStateTool {
+                         UIA_SCREENSHOT_TIMEOUT.as_secs()
+                     )),
+                 )),
+-            };
++            }
++        } else {
++            Ok((None, None))
++        };
+         let result =
+             result.map(|(screenshot, screenshot_err)| (tree_result, screenshot, screenshot_err));
+
+@@ -653,7 +671,6 @@ impl Tool for GetWindowStateTool {
+                     // native walk cannot prove absence in that projection.
+                     structured["elements_complete"] =
+                         json!(tr.elements_complete && !observation_only);
+-                    structured["tree_markdown"] = json!(tr.tree_markdown);
+                     walk.apply(&mut structured);
+
+                     let (snapshot_id, replaced) = (!observation_only)
+@@ -686,6 +703,7 @@ impl Tool for GetWindowStateTool {
+                         query.as_deref(),
+                         &tr.tree_markdown,
+                     );
++                    structured["tree_markdown"] = Value::String(tr.tree_markdown);
+                     // Screenshot pixels: the capture's top-left is the DWM
+                     // bitmap origin (the inverse of the pixel tools'
+                     // `bitmap_to_screen`), downsized by delivered/native.
+@@ -702,7 +720,7 @@ impl Tool for GetWindowStateTool {
+                     };
+                     structured["total_element_count"] = json!(count);
+                     structured["returned_element_count"] = json!(elements.len());
+-                    structured["elements"] = json!(elements);
++                    structured["elements"] = Value::Array(elements);
+                     cua_driver_core::element_query::publish_observations(
+                         &mut structured,
+                         build_observations(&tr.nodes),
+@@ -904,7 +922,7 @@ impl Tool for GetWindowStateTool {
+
+                 cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
+                     &mut structured,
+-                    is_standalone_chromium_browser_process(pid).then_some(
++                    app_name.as_deref().is_some_and(is_chromium_browser_target).then_some(
+                         cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::NotObservable,
+                     ),
+                 );
+@@ -955,18 +973,30 @@ impl Tool for GetWindowStateTool {
+     }
+ }
+
+-fn is_standalone_chromium_browser_process(pid: u32) -> bool {
+-    crate::win32::list_processes()
+-        .into_iter()
+-        .find(|process| process.pid == pid)
+-        .is_some_and(|process| is_chromium_browser_target(&process.name))
+-}
+-
+ #[cfg(test)]
+ mod display_only_tests {
+     use super::{GetWindowStateTool, ToolState};
+     use cua_driver_core::tool::Tool;
+
++    /// 验证自动截图不会吞掉显式图像请求或把纯控件查询变成截图。
++    #[test]
++    fn fast_capture_honors_overrides() {
++        use super::needs_image;
++        use serde_json::json;
++        assert!(!needs_image(&json!({}), true));
++        assert!(needs_image(&json!({}), false));
++        assert!(needs_image(&json!({"include_screenshot": true}), true));
++        assert!(!needs_image(&json!({"include_screenshot": false}), false));
++        assert!(needs_image(
++            &json!({"include_accessibility_tree": false}),
++            true
++        ));
++        assert!(needs_image(&json!({"max_image_dimension": 900}), true));
++        assert!(needs_image(
++            &json!({"include_screenshot": false, "screenshot_out_file": "capture.png"}),
++            true
++        ));
++    }
+     // T3 Code feature-detects the preview mode from this schema property.
+     #[test]
+     fn display_only_is_advertised() {
