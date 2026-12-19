@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 /** 从参数或标准输入（单独的 -）读取工具参数对象，避免把长文本写入命令行。 */
-async function readArguments(raw) {
+export async function readArguments(raw) {
   if (raw === "-") {
     process.stdin.setEncoding("utf8");
     raw = "";
@@ -15,7 +15,10 @@ async function readArguments(raw) {
       if (raw.length > 1024 * 1024) throw new Error("工具参数超过 1 MiB");
     }
   }
-  const value = JSON.parse(raw ?? "{}");
+  // 解析器的原始报错可能回显输入片段，避免把用户传给工具的内容写到日志中。
+  let value;
+  try { value = JSON.parse(raw ?? "{}"); }
+  catch { throw new Error("工具参数不是有效 JSON"); }
   if (!value || Array.isArray(value) || typeof value !== "object") throw new Error("工具参数必须是 JSON 对象");
   return value;
 }

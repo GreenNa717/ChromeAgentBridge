@@ -15,6 +15,7 @@ import { BridgeHubManager } from "./bridge/ws-hub.js";
 import { registerNativeMessagingHosts, runNativeHostSession, readLocalTrayConfig } from "./bridge/native-host.js";
 import { AgentSession, readBrowserOption } from "./bridge/agent-session.js";
 import { runToolCommand } from "./tools/cli.js";
+import { runCuaCommand } from "./tools/cua-cli.js";
 import { registerAllTools } from "./tools/registry.js";
 import { registerStatusTools } from "./tools/status-tools.js";
 import { registerTabTools } from "./tools/tab-tools.js";
@@ -37,6 +38,11 @@ function isDaemonMode(argv) {
  */
 async function main() {
   const argv = process.argv.slice(2);
+  // 显式桌面调用只启动自己的 stdio 子进程，不启动浏览器 Hub 或注册原生宿主。
+  if (argv.includes("--cua")) {
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+    return runCuaCommand(root, argv);
+  }
   if (argv.includes("--native-host")) {
     await runNativeHostSession();
     process.exit(0);

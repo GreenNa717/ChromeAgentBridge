@@ -2,6 +2,14 @@
 
 ## Windows 客户端快速接入
 
+### 桌面操作：Cua Fast
+
+打开 **ChromeAgentBridge → Cua Fast · 桌面 → 测试 MCP**。测试会发现工具并试调内置指南，不读取你的屏幕。勾选需要的 Agent，单击 **一键部署**，然后在对应 Agent 里重新加载 MCP。桌面模式无需浏览器扩展，也不用预先启动守护进程。可用「列出可用窗口」试用。
+
+已有浏览器接入可以保留。只想连接网页时选「浏览器扩展」，操作本机窗口时选「Cua Fast · 桌面」。切换时会清空勾选，不会删除已部署的服务。没有预设的 Agent 可在「其他 Agent」复制配置。桌面驱动仅向本机进程提供 stdio，不监听网络端口。
+
+### 浏览器操作：扩展桥接
+
 1. Windows 搜索 **ChromeAgentBridge** 打开客户端。使用免安装包时，先把 `dist/ChromeAgentBridge-win-x64.zip` 完整解压到固定目录，再双击其中的 `ChromeAgentBridge.exe`。内含 Node 运行时和扩展，不能只移动 EXE。
 2. 左侧默认 **Microsoft Edge**，右侧勾选要使用的 Agent，点 **一键部署**。如果扩展尚未连接，客户端按勾选项打开扩展管理页并复制路径。第一次使用 Edge 时，在 `edge://extensions/` 开启 **开发人员模式 → 加载解压缩的扩展**，在选择目录时粘贴路径。后续启动会自动配对，无需重复加载。[Edge 本地扩展安装说明](https://learn.microsoft.com/microsoft-edge/extensions/getting-started/extension-sideloading)
 3. 看到「扩展已连接」后，在 Agent 里重新加载 MCP 或重启该 Agent，按提示允许使用工具。试着输入：**列出在线浏览器，然后列出 Edge 的标签页。** 工具名仍是 `chrome_list_browsers` / `chrome_list_tabs`，不需要另一套 Edge 工具。
@@ -9,11 +17,32 @@
 
 **接入范围**：支持本机运行的 MCP stdio 客户端。预设 Codex、Claude Code、Claude Desktop、Cursor、VS Code、Gemini CLI、Antigravity、OpenCode、Windsurf 的用户级配置。默认只检测配置文件或目录，不代表 Agent 已启动；「已配置」表示文件已写入，不代表 Agent 已授权。不同配置档或其它工具可在「其他 Agent」复制通用 JSON、TOML、VS Code、OpenCode 配置或 PowerShell 命令。只支持远程 HTTP 的云端 Agent 不能直接连接此本机服务。
 
-**配置和撤销**：只改勾选项目下的 `chrome-agent-bridge` 项，已有文件先在同目录备份为 `*.cab-*.bak`，不会把浏览器密钥写入 Agent 配置。文件路径可悬停查看；同名冲突、格式损坏时跳过该项并显示原因。点击「移除接入」仅移除当前安装管理的条目。迁移目录前先移除，再从新位置部署。关闭窗口会隐藏到托盘；「退出」停止客户端托管的服务，不会关闭浏览器和独立运行的 Agent。
+**配置和撤销**：只改所选 Agent 中当前模式的服务项（`chrome-agent-bridge` 或 `cua-fast`），已有文件先在同目录备份为 `*.cab-*.bak`，不会把浏览器密钥写入 Agent 配置。文件路径可悬停查看；同名冲突、格式损坏时跳过该项并显示原因。点击「移除接入」仅移除当前安装管理的条目。迁移目录前先移除，再从新位置部署。关闭窗口会隐藏到托盘；「退出」停止客户端托管的服务，不会关闭浏览器和独立运行的 Agent。
 
 ### 命令行接入
 
 以下命令在构建后的项目根目录执行。免安装包中可将 `node` 替换为 `.\runtime\node.exe`。
+
+**Cua Fast**：支持 stdio 的客户端直接以驱动为命令、`mcp` 和 `--direct` 为两个独立参数；生成配置时自动使用当前安装位置。以下各行按需执行：
+
+```powershell
+# 只读测试及配置预览；json 也可替换为 codex、vscode、opencode、cli
+node mcp-server/index.js --cua --check
+node mcp-server/dist/deploy.js --cua --list
+node mcp-server/dist/deploy.js --cua --copy json
+
+# 仅部署到指定客户端；撤销时把 --apply 改为 --remove
+node mcp-server/dist/deploy.js --cua --apply codex,cursor
+
+# 非 MCP Agent：列出工具和参数，或用 JSON 调用一个工具
+node mcp-server/index.js --cua --tools
+node mcp-server/index.js --cua --call get_screen_size
+'{"topic":"overview"}' | node mcp-server/index.js --cua --call get_guide -
+```
+
+命令行的标准输出是 JSON，执行失败时退出码非零。每次命令独立启动并关闭桌面会话，不能跨进程复用控件令牌或截图标识；连续任务优先用原生 MCP 长连接，或一次调用 `run_steps` / `run_script`。多个 Agent 可以同时配置，但不要让它们同时向同一窗口输入。
+
+**浏览器桥接**：不传 `--cua` 时保持原行为。
 
 ```powershell
 node mcp-server/dist/deploy.js --list
@@ -170,7 +199,7 @@ npm run cua:build -- --baseline --test
 npm run cua:bench
 ```
 
-补丁只应用到临时副本，子模块保留原样。将 MCP 客户端的命令设为 `dist/cua-fast/cua-driver.exe` 的**绝对路径**，参数为 `["mcp", "--direct"]`，使用 stdio 长连接，不要每一步都启动一次进程。移除此配置即可停用。
+补丁只应用到临时副本，子模块保留原样。将 MCP 客户端的命令设为 `dist/cua-fast/cua-driver.exe` 的**绝对路径**，参数为 `["mcp", "--direct"]`。构建客户端前先生成驱动，`npm run build:client` 即会将它和相应许可打包；未构建驱动时仍可独立使用浏览器模式。
 
 - **窗口稳定**：用 `get_window_state` 指定 `pid`、`window_id`、`tree_format:"elements"` 和 `include_screenshot:false`。一次取到控件令牌，再用 `run_steps` 顺序操作，在末尾 `observe:{}`。选择提交、切换窗口或重排控件前分批，不能复用已失效的令牌。
 - **界面变化**：在同一步写 `wait_for` 和按名称定位的动作，精确窗口命中时只遍历一次。用 `expect` 检查结果，不必靠固定休眠。首次重试从 16 ms 起，逐步退回 100 ms。失败会停止，已执行的动作不自动重放。

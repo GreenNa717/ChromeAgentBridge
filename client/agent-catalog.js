@@ -5,6 +5,7 @@
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
+import { CUA_SERVICE } from "../shared/cua-launch.js";
 
 /** 各 Agent 共同的服务名，兼容 TOML 裸键以及 MCP 工具命名限制。 */
 export const SERVICE = "chrome-agent-bridge";
@@ -45,24 +46,29 @@ export function getAgentCatalog(home = os.homedir(), env = process.env) {
 
 /** 将同一条可执行命令转换为对应方言，不在配置中保存本机 Token、端口或用户登录态。 */
 export function serverEntry(format, launch, browser) {
-  const args = browser ? [launch.entry, "--browser=" + browser] : [launch.entry];
-  if (format === "opencode") return { type: "local", command: [launch.node, ...args], enabled: true };
-  if (format === "vscode") return { type: "stdio", command: launch.node, args };
-  return { command: launch.node, args };
+  const desktop = launch.service === CUA_SERVICE;
+  if (desktop && browser) throw new Error("Cua Fast 不使用浏览器参数");
+  const command = desktop ? launch.command : launch.node;
+  const args = desktop ? [...launch.args] : browser ? [launch.entry, "--browser=" + browser] : [launch.entry];
+  if (format === "opencode") return { type: "local", command: [command, ...args], enabled: true };
+  if (format === "vscode") return { type: "stdio", command, args };
+  return { command, args };
 }
 
 /** 生成可独立粘贴的配置；Codex 注释标记限定自动更新和移除的边界。 */
 export function configSnippet(format, launch, browser, eol = "\n") {
   const entry = serverEntry(format, launch, browser);
+  const service = launch.service ?? SERVICE;
   if (format === "codex") {
+    const marker = service === CUA_SERVICE ? "CuaFast" : "ChromeAgentBridge";
     return [
-      "# >>> ChromeAgentBridge",
-      "[mcp_servers." + SERVICE + "]",
+      "# >>> " + marker,
+      "[mcp_servers." + service + "]",
       "command = " + JSON.stringify(entry.command),
       "args = " + JSON.stringify(entry.args),
-      "# <<< ChromeAgentBridge",
+      "# <<< " + marker,
     ].join(eol);
   }
   if (!Object.hasOwn(SECTIONS, format)) throw new Error("未知 Agent 配置格式");
-  return JSON.stringify({ [SECTIONS[format]]: { [SERVICE]: entry } }, null, 2).replaceAll("\n", eol);
+  return JSON.stringify({ [SECTIONS[format]]: { [service]: entry } }, null, 2).replaceAll("\n", eol);
 }

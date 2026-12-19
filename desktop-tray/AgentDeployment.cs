@@ -40,30 +40,44 @@ namespace ChromeAgentBridgeTray
             _entry = Path.Combine(manager.ProjectRoot, "mcp-server", "dist", "deploy.js");
         }
 
+        /// <summary>与源码版及免安装包共用的桌面驱动位置。不搜索本机其它同名安装。</summary>
+        public string CuaPath { get { return Path.Combine(_manager.ProjectRoot, "dist", "cua-fast", "cua-driver.exe"); } }
+
         /// <summary>运行固定操作并捕获 UTF-8 输出；返回码 2 代表部分失败，需展示逐项结果。</summary>
-        private string Invoke(string arguments)
+        private string Invoke(string arguments, bool check = false)
         {
-            if (!File.Exists(_entry)) throw new FileNotFoundException("找不到部署模块，请重新构建客户端。");
+            string entry = check ? Path.Combine(_manager.ProjectRoot, "mcp-server", "index.js") : _entry;
+            if (!File.Exists(entry)) throw new FileNotFoundException("找不到接入模块，请重新构建客户端。");
             int code;
             string error;
             string output = ProcessRunner.RunCommandCapture(_manager.NodeExecutable,
-                "\"" + _entry + "\" " + arguments, _manager.ProjectRoot, 10000, out code, out error);
+                "\"" + entry + "\" " + arguments, _manager.ProjectRoot, check ? 22000 : 10000, out code, out error);
             if ((code != 0 && code != 2) || string.IsNullOrWhiteSpace(output))
                 throw new InvalidOperationException(string.IsNullOrEmpty(error) ? "部署模块无响应" : error.Substring(0, Math.Min(200, error.Length)));
             return output;
         }
 
-        /// <summary>仅对勾选的目录 ID 执行操作；无 ID 时仅查询。</summary>
-        public AgentResult[] Query(string[] ids, BrowserTarget browser, bool remove)
+        /// <summary>用真实 stdio 握手并试调指南，仅显示已发现的工具数。</summary>
+        public int CheckCua()
         {
-            string args = ids == null ? "--list" : (remove ? "--remove " : "--apply ") + string.Join(",", ids) + BrowserArgument(browser);
+            var result = new JavaScriptSerializer().Deserialize<System.Collections.Generic.Dictionary<string, object>>(
+                Invoke("--cua --check", true));
+            if (!Convert.ToBoolean(result["ok"])) throw new InvalidOperationException("桌面 MCP 测试失败");
+            return Convert.ToInt32(result["toolCount"]);
+        }
+
+        /// <summary>仅对勾选的目录 ID 执行操作；无 ID 时仅查询。</summary>
+        public AgentResult[] Query(string[] ids, BrowserTarget browser, bool remove, bool cua)
+        {
+            string args = ids == null ? "--list" : (remove ? "--remove " : "--apply ") + string.Join(",", ids);
+            args += cua ? " --cua" : ids == null ? "" : BrowserArgument(browser);
             return new JavaScriptSerializer().Deserialize<AgentResult[]>(Invoke(args));
         }
 
         /// <summary>生成可直接粘贴的标准配置，兼容自定义 Agent。</summary>
-        public string Snippet(string format, BrowserTarget browser)
+        public string Snippet(string format, BrowserTarget browser, bool cua)
         {
-            return Invoke("--copy " + format + BrowserArgument(browser));
+            return Invoke("--copy " + format + (cua ? " --cua" : BrowserArgument(browser)));
         }
 
         /// <summary>自动路由不指定 --browser，部署到指定内核时添加稳定别名。</summary>
