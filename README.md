@@ -82,6 +82,7 @@ ChromeAgentBridge/
 ├─ desktop-tray/              # Windows 客户端、浏览器引导与托盘（C# WinForms）
 ├─ client/                    # Agent 适配器目录、独立配置读写与部署命令，编译到 mcp-server/dist/deploy.js
 ├─ shared/                    # 前后端共享工具（Semver 比对、回环 URL 校验与高风险关键词/代码模式规则）
+├─ cua/                       # 可选的 trycua/cua 子模块，仅用于对比测试
 ├─ tests/                     # 基于 node:test 的自动化回归测试套（auth/hub/failover/guards/snapshot-dom/updater）
 └─ scripts/                   # 一键编译、客户端进程管理与带 Node 运行时的免安装打包
 ```
@@ -145,6 +146,16 @@ ChromeAgentBridge/
 | `chrome_evaluate` | 在页面 `MAIN` 世界执行 JS 表达式或多语句（默认通过 `chrome.scripting` 不弹调试横幅；强 CSP 站点或跨 iframe 严格求值可传 `trusted: true` 走 CDP，统一支持 `BigInt`/循环引用/`Map`/`Set` 安全序列化） |
 
 ## 构建与使用
+
+构建和运行 ChromeAgentBridge 不依赖 [Cua](https://github.com/trycua/cua)。如需对比测试，可按以下方式拉取项目锁定的 Cua 版本：
+
+```bash
+# 新克隆项目时一并拉取
+git clone --recurse-submodules https://github.com/GreenNa717/ChromeAgentBridge.git
+
+# 已克隆项目时，在项目根目录执行
+git submodule update --init --recursive -- cua
+```
 
 > 仓库已将编译产物（`dist/`、`extension/dist/`、`mcp-server/dist/`）与本机随机鉴权文件移出 Git 跟踪，首次克隆或拉取后请先安装依赖并构建一次。
 

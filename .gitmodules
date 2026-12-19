@@ -1,0 +1,4 @@
+[submodule "cua"]
+	path = cua
+	url = https://github.com/trycua/cua.git
+	shallow = true
