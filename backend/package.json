@@ -1,0 +1,15 @@
+{
+  "name": "browser-agent-bridge-backend",
+  "version": "2.0.0",
+  "description": "BrowserAgentBridge 本地 MCP 后端与 WebSocket Hub/Peer 中继服务",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "ws": "^8.18.0",
+    "zod": "^3.24.2"
+  }
+}

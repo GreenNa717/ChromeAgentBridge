@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>BrowserAgentBridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body data-theme="dark">
+  <header class="card header-card">
+    <div class="title-row">
+      <span id="dot" class="status-dot"></span>
+      <span>BrowserAgentBridge</span>
+    </div>
+    <span id="badgeText" class="subtitle-text">自动检测中...</span>
+  </header>
+
+  <section class="card">
+    <div class="pill-grid">
+      <div class="status-pill">
+        <span class="pill-label">本地服务</span>
+        <span id="hubStateText" class="pill-value">探测中</span>
+      </div>
+      <div class="status-pill">
+        <span class="pill-label">自动配对</span>
+        <span id="pairingStateText" class="pill-value">检查中</span>
+      </div>
+    </div>
+    <div id="statusMsg" class="center-text">正在自动检测本地服务与连接状态...</div>
+  </section>
+
+  <section class="action-grid">
+    <button id="pauseBtn" class="btn-warn" type="button">暂停操控</button>
+    <button id="hudBtn" type="button">隐藏状态栏</button>
+    <button id="testHudBtn" type="button">测试状态栏</button>
+    <button id="reconnectBtn" type="button">立即重连</button>
+    <button id="reloadExtensionBtn" class="full-span" type="button" hidden>重新加载扩展（不刷新网页）</button>
+  </section>
+
+  <section class="card">
+    <div class="section-label">版本与自动更新</div>
+    <div id="updateStatusText" class="center-text">正在检测版本...</div>
+    <div class="btn-row">
+      <button id="autoUpdateToggleBtn" class="btn-good" type="button">自动更新：开</button>
+      <button id="checkUpdateBtn" type="button">检查更新</button>
+      <button id="applyUpdateBtn" class="btn-primary" type="button" hidden>立即更新</button>
+      <button id="dismissUpdateBtn" type="button" hidden>忽略</button>
+    </div>
+  </section>
+
+  <details class="advanced-panel">
+    <summary>高级设置（外观自定义 · 安全规则 · 手动连接）</summary>
+    <div class="advanced-body">
+      <section class="card nested-card">
+        <div class="section-label">外观主题与布局自定义</div>
+        <div class="choice-grid-2">
+          <button data-theme-choice="dark" type="button">深海夜色</button>
+          <button data-theme-choice="light" type="button">纯净浅白</button>
+          <button data-theme-choice="slate" type="button">石墨灰调</button>
+          <button data-theme-choice="warm" type="button">暖纸护眼</button>
+        </div>
+
+        <div class="section-label">状态栏停靠位置</div>
+        <div class="choice-grid-3">
+          <button data-dock="bottom" type="button">底部</button>
+          <button data-dock="top" type="button">顶部</button>
+          <button data-dock="right" type="button">右侧栏</button>
+        </div>
+
+        <div class="section-label">留白间距密度</div>
+        <div class="choice-grid-3">
+          <button data-density="compact" type="button">紧凑</button>
+          <button data-density="comfortable" type="button">标准</button>
+          <button data-density="spacious" type="button">宽松</button>
+        </div>
+
+        <div class="section-label">强调色与字号缩放</div>
+        <div class="accent-row">
+          <button class="accent-swatch" data-accent="#2563eb" style="background:#2563eb;" title="海洋蓝" type="button"></button>
+          <button class="accent-swatch" data-accent="#0f766e" style="background:#0f766e;" title="青碧绿" type="button"></button>
+          <button class="accent-swatch" data-accent="#4f46e5" style="background:#4f46e5;" title="靛青紫" type="button"></button>
+          <button class="accent-swatch" data-accent="#b45309" style="background:#b45309;" title="琥珀棕" type="button"></button>
+          <button class="accent-swatch" data-accent="#15803d" style="background:#15803d;" title="松石绿" type="button"></button>
+          <input id="customAccentInput" type="color" value="#2563eb" title="自定义强调色" />
+        </div>
+        <div class="scale-row">
+          <button id="fontScaleDownBtn" type="button">字号 -</button>
+          <span id="fontScaleText" class="scale-label">100%</span>
+          <button id="fontScaleUpBtn" type="button">字号 +</button>
+        </div>
+      </section>
+
+      <section class="card nested-card">
+        <div class="section-label">安全护栏与标签页隔离</div>
+        <input id="protectedDomainsInput" type="text" placeholder="受保护域名（逗号分隔，如 alipay.com）" />
+        <div class="choice-grid-2">
+          <button id="guardToggleBtn" type="button">高风险确认：已开启</button>
+          <button id="saveProtectionBtn" class="btn-primary" type="button">保存规则</button>
+        </div>
+        <div class="choice-grid-2">
+          <button id="isolationToggleBtn" type="button">标签页隔离：已关闭</button>
+          <button id="authTabBtn" type="button">授权当前页</button>
+        </div>
+      </section>
+
+      <section class="card nested-card">
+        <div class="section-label">手动地址与密钥兜底</div>
+        <div class="input-row">
+          <input id="wsUrlInput" type="text" value="ws://127.0.0.1:18923" />
+          <button id="saveWsBtn" class="btn-primary" type="button">连接</button>
+        </div>
+        <div class="input-row">
+          <input id="tokenInput" type="password" placeholder="自动拉取失败时可粘贴密钥" autocomplete="off" />
+          <button id="saveTokenBtn" type="button">保存</button>
+        </div>
+        <button id="clearLogsBtn" type="button">清空页内操作日志</button>
+      </section>
+    </div>
+  </details>
+
+  <script src="dist/popup.js"></script>
+</body>
+</html>

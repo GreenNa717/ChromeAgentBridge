@@ -1,18 +1,18 @@
 {
-  "name": "chrome-agent-bridge",
-  "version": "1.4.1",
+  "name": "browser-agent-bridge",
+  "version": "2.0.0",
   "private": true,
-  "description": "ChromeAgentBridge：Edge 等多浏览器桌面客户端、MCP 桥接与 Agent 部署",
+  "description": "BrowserAgentBridge：多浏览器桌面客户端、独立 SQLite 数据层、MCP 桥接与 Agent 部署",
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "build": "node scripts/build.mjs",
     "build:client": "node scripts/build.mjs --client",
-    "agents": "node mcp-server/dist/deploy.js",
     "build:js": "node scripts/build.mjs --js-only",
     "build:exe": "node scripts/build.mjs --exe-only",
-    "start:daemon": "node mcp-server/index.js --daemon",
-    "token": "node -e \"import('./mcp-server/src/bridge/auth.js').then(m => { console.log('Token Path:', m.getBridgeTokenPath()); console.log('Bridge Token:', m.ensureLocalBridgeToken()); })\""
+    "agents": "node backend/dist/deploy.js",
+    "start:daemon": "node backend/index.js --daemon",
+    "token": "node -e \"import('./backend/src/core/auth.js').then(m => { console.log('Token Path:', m.getBridgeTokenPath()); console.log('Bridge Token:', m.ensureLocalBridgeToken()); })\""
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
