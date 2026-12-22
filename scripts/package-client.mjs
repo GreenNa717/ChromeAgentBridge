@@ -58,14 +58,6 @@ export async function packageClient(root, deployment) {
     copy("mcp-server/index.js");
     copy("mcp-server/dist/native.js");
     copy("mcp-server/dist/deploy.js");
-    // Cua Fast 是可选组件。只打包正式驱动和许可，不携带测试程序、会话目录或编译缓存。
-    const cuaDriver = "dist/cua-fast/cua-driver.exe";
-    if (fs.existsSync(path.join(root, cuaDriver))) {
-      copy(cuaDriver);
-      copy("cua/LICENSE.md", "dist/cua-fast/LICENSE.md");
-      copy("cua/libs/cua-driver/rust/THIRD_PARTY_NOTICES.md", "dist/cua-fast/THIRD_PARTY_NOTICES.md");
-      console.log("[build] 已包含 Cua Fast 桌面 MCP");
-    }
     for (const dir of ["extension", "dist/firefox-extension"]) {
       for (const name of ["manifest.json", "popup.html", "popup.css", "dist/background.js", "dist/content.js", "dist/popup.js"]) {
         copy(path.join(dir, name));

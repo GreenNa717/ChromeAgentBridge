@@ -6,10 +6,6 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "cua:build": "node cua-fast/build.mjs",
-    "cua:bench": "node cua-fast/benchmark.mjs",
-    "cua:agents": "node mcp-server/dist/deploy.js --cua",
-    "cua:check": "node mcp-server/index.js --cua --check",
     "build": "node scripts/build.mjs",
     "build:client": "node scripts/build.mjs --client",
     "agents": "node mcp-server/dist/deploy.js",

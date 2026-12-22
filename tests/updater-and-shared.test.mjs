@@ -9,11 +9,8 @@ import path from "node:path";
 import test from "node:test";
 import { compareSemver, isLoopbackUrl } from "../shared/semver.js";
 import { UpdateManager } from "../mcp-server/src/bridge/updater.js";
-import { getAgentCatalog, configSnippet, SECTIONS, SERVICE } from "../client/agent-catalog.js";
+import { getAgentCatalog, configSnippet } from "../client/agent-catalog.js";
 import { configureAgent } from "../client/config-store.js";
-import { cuaLaunch, CUA_SERVICE, requireCua } from "../shared/cua-launch.js";
-import { parse as parseToml } from "smol-toml";
-import { runCuaCommand } from "../mcp-server/src/tools/cua-cli.js";
 
 test("Agent 部署：9 个适配器、路径转义、备份、更新、冲突保护与移除", () => {
   // 只在独立的临时目录生成配置，覆盖 BOM、注释、中文及含空格路径。
@@ -49,69 +46,6 @@ test("Agent 部署：9 个适配器、路径转义、备份、更新、冲突保
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("Cua Fast：9 个适配器并存、精确启动参数、备份及独立移除", () => {
-  // 只读写临时的 Agent 配置，检查实际文件而非仅检查生成函数的返回值。
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cab-cua-"));
-  const desktop = cuaLaunch(path.join(dir, "带 空格的目录"));
-  const browser = { node: process.execPath, entry: path.join(dir, "index.js") };
-  try {
-    for (const agent of getAgentCatalog(path.join(dir, "便携包 真实验收", "临时 用户"), {})) {
-      const read = () => {
-        const raw = fs.readFileSync(agent.file, "utf8");
-        return (agent.format === "codex" ? parseToml(raw) : JSON.parse(raw))[SECTIONS[agent.format]];
-      };
-      assert.equal(configureAgent(agent, browser, "apply", "edge").ok, true);
-      assert.equal(fs.readdirSync(path.dirname(agent.file)).some(name => name.endsWith(".tmp")), false);
-      const original = fs.readFileSync(agent.file);
-      const previous = read()[SERVICE];
-      const applied = configureAgent(agent, desktop, "apply");
-      assert.equal(applied.ok, true, agent.id + ": " + applied.error);
-      assert.deepEqual(fs.readFileSync(applied.backup), original);
-      const group = read();
-      assert.deepEqual(group[SERVICE], previous);
-      const entry = group[CUA_SERVICE];
-      const command = agent.format === "opencode" ? entry.command : [entry.command, ...entry.args];
-      assert.deepEqual(command, [desktop.command, "mcp", "--direct"]);
-      assert.equal(configureAgent(agent, desktop, "apply").changed, false);
-      assert.equal(configureAgent(agent, desktop, "list").configured, true);
-      assert.equal(configureAgent(agent, desktop, "remove").configured, false);
-      assert.deepEqual(read()[SERVICE], previous);
-      assert.equal(read()[CUA_SERVICE], undefined);
-      assert.equal(configureAgent(agent, desktop, "apply").ok, true);
-      assert.equal(configureAgent(agent, browser, "remove").ok, true);
-      assert.deepEqual(read()[CUA_SERVICE], entry);
-      const other = cuaLaunch(path.join(dir, "other"));
-      const before = fs.readFileSync(agent.file);
-      assert.equal(configureAgent(agent, other, "apply").ok, false);
-      assert.equal(configureAgent(agent, other, "remove").ok, false);
-      assert.deepEqual(fs.readFileSync(agent.file), before);
-    }
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("Cua Fast：不接受浏览器混用或缺失的驱动，不触发桌面操作", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cab-no-cua-"));
-  try {
-    const launch = cuaLaunch(dir);
-    assert.throws(() => requireCua(launch), /未找到 Cua Fast/);
-    assert.throws(() => configSnippet("json", launch, "edge"), /不使用浏览器/);
-    await assert.rejects(runCuaCommand(dir, ["--cua", "--check"]), /未找到 Cua Fast/);
-    for (const args of [["--call"], ["--tools", "--daemon"], ["--call", "click", "{}", "--tools"]]) {
-      await assert.rejects(runCuaCommand(dir, ["--cua", ...args]), /用法/);
-    }
-    const agent = getAgentCatalog(dir, {}).find(item => item.id === "cursor");
-    fs.mkdirSync(path.dirname(agent.file), { recursive: true });
-    const duplicate = '{"mcpServers":{"cua-fast":{}, "cua-fast":{}}}';
-    fs.writeFileSync(agent.file, duplicate);
-    assert.match(configureAgent(agent, launch, "apply").error, /重复键/);
-    assert.equal(fs.readFileSync(agent.file, "utf8"), duplicate);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

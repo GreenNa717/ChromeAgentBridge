@@ -9,7 +9,6 @@ import { isDeepStrictEqual } from "node:util";
 import { parseTree, getNodeValue, modify, applyEdits } from "jsonc-parser";
 import { parse as parseToml } from "smol-toml";
 import { SECTIONS, SERVICE, configSnippet, serverEntry } from "./agent-catalog.js";
-import { CUA_SERVICE } from "../shared/cua-launch.js";
 
 /** 标记允许显示给用户的错误，第三方解析器的原始错误不直接透出。 */
 class ConfigError extends Error {}
@@ -22,7 +21,7 @@ function uniqueChild(node, name) {
 }
 
 /** 解析并检查目标字典结构，空文件视为全新配置。 */
-function decode(text, format, service) {
+function decode(text, format) {
   if (!text.trim()) return {};
   const section = SECTIONS[format];
   let result;
@@ -34,7 +33,7 @@ function decode(text, format, service) {
     const root = parseTree(text, errors, { allowTrailingComma: true });
     if (errors.length || root?.type !== "object") throw new ConfigError("JSON 格式错误，请先修复原配置");
     const group = uniqueChild(root, section);
-    if (group?.type === "object") uniqueChild(group, service);
+    if (group?.type === "object") uniqueChild(group, SERVICE);
     result = getNodeValue(root);
   }
   const map = result[section];
@@ -48,7 +47,7 @@ function decode(text, format, service) {
 function ownedBrowser(entry, format, launch) {
   const argv = format === "opencode" ? entry?.command : entry?.args;
   const option = Array.isArray(argv) ? argv.at(-1) : null;
-  const target = launch.service !== CUA_SERVICE && typeof option === "string" && /^--browser=[a-z0-9_-]{1,64}$/.test(option) ? option.slice(10) : "";
+  const target = typeof option === "string" && /^--browser=[a-z0-9_-]{1,64}$/.test(option) ? option.slice(10) : "";
   if (!isDeepStrictEqual({ ...entry }, serverEntry(format, launch, target))) {
     throw new ConfigError("同名配置非本客户端管理，请先检查原文件");
   }
@@ -73,28 +72,19 @@ function saveConfig(file, original, next) {
   const suffix = ".cab-" + randomUUID();
   const temp = file + suffix + ".tmp";
   const backup = original ? file + suffix + ".bak" : null;
-  // 独占创建成功后才接管清理，即使写入中途失败也不留下半份配置。
-  const fd = fs.openSync(temp, "wx", 0o600);
-  let pending = true;
   try {
-    try { fs.writeFileSync(fd, next, "utf8"); }
-    finally { fs.closeSync(fd); }
+    fs.writeFileSync(temp, next, { encoding: "utf8", flag: "wx", mode: 0o600 });
     if (original) {
       fs.writeFileSync(backup, original, { flag: "wx", mode: 0o600 });
       if (!fs.readFileSync(file).equals(original)) throw new ConfigError("配置刚被其它程序修改，请刷新重试");
       fs.renameSync(temp, file);
-      pending = false;
     } else {
       // 首次创建不覆盖并发出现的文件。
       fs.copyFileSync(temp, file, fs.constants.COPYFILE_EXCL);
     }
     return backup;
   } finally {
-    // Windows 上 Node 24.12 的 rmSync 在部分中文路径会异常退出。这里只需删除自己写出的单个文件。
-    if (pending) {
-      try { fs.unlinkSync(temp); }
-      catch (err) { if (err.code !== "ENOENT") throw err; }
-    }
+    fs.rmSync(temp, { force: true });
   }
 }
 
@@ -112,10 +102,9 @@ function updateConfig(agent, launch, action, browser) {
   const { file, format } = agent;
   const { original, text, bom } = readConfig(file);
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  const service = launch.service ?? SERVICE;
-  const before = decode(text, format, service);
+  const before = decode(text, format);
   const section = SECTIONS[format];
-  const item = before[section]?.[service];
+  const item = before[section]?.[SERVICE];
   const current = item === undefined ? null : ownedBrowser(item, format, launch);
   const previous = current !== null && format === "codex" ? configSnippet(format, launch, current, eol) : null;
   if (previous && !text.includes(previous)) throw new ConfigError("缺少完整的 Codex 托管标记");
@@ -126,18 +115,18 @@ function updateConfig(agent, launch, action, browser) {
   const source = text.trim() ? text : "{}";
   const next = format === "codex"
     ? editToml(text, previous, desired, launch, eol)
-    : applyEdits(source, modify(source, [section, service], value, {
+    : applyEdits(source, modify(source, [section, SERVICE], value, {
         formattingOptions: { tabSize: 2, insertSpaces: true, eol },
       }));
   // 二次解析检查新增、移除和无关字段，保证任何结构性偏差都不会落盘。
-  const after = decode(next, format, service);
-  const verified = after[section]?.[service];
+  const after = decode(next, format);
+  const verified = after[section]?.[SERVICE];
   if (value === undefined ? verified !== undefined : !isDeepStrictEqual({ ...verified }, value)) {
     throw new ConfigError("配置校验失败");
   }
   for (const parsed of [before, after]) {
     if (!parsed[section]) continue;
-    delete parsed[section][service];
+    delete parsed[section][SERVICE];
     if (!Object.keys(parsed[section]).length) delete parsed[section];
   }
   if (!isDeepStrictEqual({ ...before }, { ...after })) throw new ConfigError("其它设置发生变化，已取消写入");
@@ -147,17 +136,13 @@ function updateConfig(agent, launch, action, browser) {
 
 /** 返回可供 UI 展示的结果；批量部署时单个失败不会阻止其它目标。 */
 export function configureAgent(agent, launch, action, browser = "") {
-  const service = launch.service ?? SERVICE;
   try {
     if (!["list", "apply", "remove"].includes(action)) throw new ConfigError("未知操作");
-    if (service === CUA_SERVICE && browser) throw new ConfigError("Cua Fast 不使用浏览器参数");
     const result = updateConfig(agent, launch, action, browser);
-    const configured = result.browser !== null;
-    const suffix = service === CUA_SERVICE ? "Cua Fast" : result.browser || "自动";
-    const status = configured ? "已配置 · " + suffix : agent.detected ? "已检测到" : "未检测到";
-    return { ...agent, ...result, service, configured, status, ok: true };
+    const status = result.browser === null ? (agent.detected ? "已检测到" : "未检测到") : "已配置 · " + (result.browser || "自动");
+    return { ...agent, ...result, status, ok: true };
   } catch (err) {
     const message = err instanceof ConfigError ? err.message : "文件操作失败：" + (err.code || "无法读写");
-    return { ...agent, service, ok: false, status: "需检查", error: message };
+    return { ...agent, ok: false, status: "需检查", error: message };
   }
 }

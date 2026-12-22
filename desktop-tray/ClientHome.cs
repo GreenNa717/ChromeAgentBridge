@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Windows.Forms;
@@ -20,9 +19,8 @@ namespace ChromeAgentBridgeTray
         private readonly Dictionary<string, Label> _states = new Dictionary<string, Label>();
         private readonly Panel _browsers, _agents, _rows;
         private readonly ComboBox _browser, _format;
-        private readonly Label _connection, _service, _guide, _feedback, _desktopTitle;
-        private readonly Button _install, _remove, _openTarget, _copyPath;
-        private readonly RadioButton _cua;
+        private readonly Label _connection, _service, _guide, _feedback;
+        private readonly Button _install, _remove;
         private readonly CheckBox _openOnDeploy;
         private readonly string[] _formats = { "json", "codex", "vscode", "opencode", "cli" };
         private ThemePalette _colors;
@@ -48,17 +46,11 @@ namespace ChromeAgentBridgeTray
 
             // 左侧选择每个 Agent 的默认浏览器，管理页和路径可分别手动打开或复制。
             _browsers = AddAt(this, new Panel(), 20, 68, 312, 438);
-            // 两套服务分别部署。切换时清空勾选，避免把浏览器的选择误用于桌面控制。
-            AddAt(_browsers, new RadioButton { Text = "浏览器扩展", Checked = true,
-                TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand }, 24, 14, 116, 30);
-            _cua = AddAt(_browsers, new RadioButton { Text = "Cua Fast · 桌面",
-                TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand }, 155, 14, 140, 30);
+            Caption(_browsers, "目标浏览器", 18, 14, 276, 30, "title");
             _browser = DropDown(_browsers, 56, BrowserTarget.All);
-            _desktopTitle = Caption(_browsers, "Windows 桌面 · MCP stdio", 12, 53, 288, 34, "title");
-            _desktopTitle.Visible = false;
             _connection = Caption(_browsers, "等待连接", 16, 91, 280, 26, "muted");
-            _openTarget = ButtonAt(_browsers, "打开扩展管理", 18, 128, 133, 36, OpenTarget);
-            _copyPath = ButtonAt(_browsers, "复制扩展路径", 161, 128, 133, 36, CopyPath);
+            ButtonAt(_browsers, "打开扩展管理", 18, 128, 133, 36, OpenBrowser);
+            ButtonAt(_browsers, "复制扩展路径", 161, 128, 133, 36, CopyPath);
             _guide = Caption(_browsers, "", 14, 174, 284, 48, "muted");
             _openOnDeploy = AddAt(_browsers, new CheckBox {
                 Text = "未连接时，部署后打开扩展页", Checked = true, TextAlign = ContentAlignment.MiddleCenter,
@@ -84,14 +76,6 @@ namespace ChromeAgentBridgeTray
             _feedback = Caption(this, "勾选要接入的 Agent。已有配置会先备份，部署后请重新加载 Agent。", 20, 515, 764, 48, "muted");
             _feedback.UseMnemonic = false;
             _feedback.Click += delegate { if (_feedback.Tag is string) MessageBox.Show(this, (string)_feedback.Tag, "接入详情"); };
-            _cua.CheckedChanged += delegate {
-                foreach (var box in _checks.Values) { box.Checked = false; box.Tag = false; }
-                foreach (var label in _states.Values) label.Text = "检测中…";
-                DisplayStatus(_latest);
-                Feedback(_cua.Checked ? "仅为选中的 Agent 配置桌面控制工具，不改变浏览器接入。"
-                    : "为选中的 Agent 配置浏览器扩展，不改变桌面接入。");
-                LoadAgents();
-            };
             UpdateButtons();
         }
 
@@ -190,22 +174,6 @@ namespace ChromeAgentBridgeTray
         public void DisplayStatus(BridgeHealthStatus status)
         {
             _latest = status;
-            bool desktop = _cua.Checked;
-            _browser.Visible = _openOnDeploy.Visible = !desktop;
-            _desktopTitle.Visible = desktop;
-            _openTarget.Text = desktop ? "测试 MCP" : "打开扩展管理";
-            _copyPath.Text = desktop ? "复制驱动路径" : "复制扩展路径";
-            bool ready = !desktop || File.Exists(_deploy.CuaPath);
-            _install.Enabled = _openTarget.Enabled = _copyPath.Enabled = ready;
-            if (desktop)
-            {
-                _service.Text = "桌面模式   ·   由 Agent 按需启动";
-                _connection.Text = ready ? "Cua Fast 驱动已就绪" : "未找到 Cua Fast 驱动";
-                _connection.ForeColor = ready ? _colors.OkColor : _colors.WarnColor;
-                _guide.Text = ready ? "无需浏览器扩展或常驻服务\r\n接入后可读取和操作本机桌面"
-                    : "请使用含驱动的完整免安装包\r\n或运行 npm run cua:build";
-                return;
-            }
             _service.Text = status == null ? "正在检测本地服务…" : !status.Reachable ? "服务离线 · 请在服务设置中启动"
                 : string.Format("服务在线   ·   浏览器 {0}   ·   MCP 连接 {1}", status.BrowserCount, status.PeerCount);
             _connection.Text = Online ? "扩展已连接" : "等待浏览器扩展连接";
@@ -227,20 +195,8 @@ namespace ChromeAgentBridgeTray
         /// <summary>仅用户主动点击时修改剪贴板。</summary>
         private void CopyPath()
         {
-            try
-            {
-                Clipboard.SetText(_cua.Checked ? _deploy.CuaPath : Target.ExtensionPath(_manager));
-                Feedback(_cua.Checked ? "驱动路径已复制。启动参数：mcp --direct" : "已复制扩展路径，请在浏览器的加载对话框中粘贴。");
-            }
+            try { Clipboard.SetText(Target.ExtensionPath(_manager)); Feedback("已复制扩展路径，请在浏览器的加载对话框中粘贴。"); }
             catch (Exception ex) { Feedback("复制失败：" + ex.Message); }
-        }
-
-        /// <summary>桌面模式仅发起一次只读探测，不开浏览器，也不把驱动设为自启动。</summary>
-        private void OpenTarget()
-        {
-            if (!_cua.Checked) { OpenBrowser(); return; }
-            Feedback("正在测试桌面 MCP…");
-            Background(_deploy.CheckCua, count => Feedback("MCP 已连通，发现 " + count + " 个工具，指南试调用成功。"));
         }
 
         /// <summary>打开安装指引时同时复制路径。如浏览器在非标准位置，展示手动管理地址。</summary>
@@ -290,11 +246,9 @@ namespace ChromeAgentBridgeTray
         {
             string format = _formats[_format.SelectedIndex];
             BrowserTarget target = Target;
-            bool desktop = _cua.Checked;
-            Background(() => _deploy.Snippet(format, target, desktop), delegate(string text) {
+            Background(() => _deploy.Snippet(format, target), delegate(string text) {
                 Clipboard.SetText(text);
-                Feedback(format == "cli" ? (desktop ? "已复制桌面 MCP 测试命令。可把 --check 换成 --tools 列出工具。"
-                    : "已复制 PowerShell 命令。可将工具名替换为 chrome_list_tabs。")
+                Feedback(format == "cli" ? "已复制 PowerShell 命令。可将工具名替换为 chrome_list_tabs。"
                     : "配置已复制。请将其中的服务条目合并到 Agent 配置中，再重新加载。");
             });
         }
@@ -303,8 +257,7 @@ namespace ChromeAgentBridgeTray
         public void LoadAgents()
         {
             BrowserTarget target = Target;
-            bool desktop = _cua.Checked;
-            Background(() => _deploy.Query(null, target, false, desktop), UpdateAgents);
+            Background(() => _deploy.Query(null, target, false), UpdateAgents);
         }
 
         /// <summary>用独立行展示每项的安装和配置状态，悬停可查看实际文件路径。</summary>
@@ -356,13 +309,11 @@ namespace ChromeAgentBridgeTray
         {
             var ids = _checks.Where(pair => pair.Value.Checked).Select(pair => pair.Key).ToArray();
             if (ids.Length == 0) { Feedback("请先勾选至少一个目标 Agent。"); return; }
-            bool desktop = _cua.Checked;
-            string service = desktop ? "Cua Fast 桌面" : "浏览器桥接";
-            if (remove && MessageBox.Show(this, "仅移除所选 Agent 中本客户端管理的" + service + "服务，继续吗？", "移除接入",
+            if (remove && MessageBox.Show(this, "仅移除所选 Agent 中本客户端管理的服务，继续吗？", "移除接入",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             BrowserTarget target = Target;
             Feedback(remove ? "正在移除接入…" : "正在备份并配置所选 Agent…");
-            Background(() => _deploy.Query(ids, target, remove, desktop), delegate(AgentResult[] results)
+            Background(() => _deploy.Query(ids, target, remove), delegate(AgentResult[] results)
             {
                 UpdateAgents(results);
                 var lines = new List<string>();
@@ -370,7 +321,7 @@ namespace ChromeAgentBridgeTray
                     lines.Add(item.Name + " · " + (!item.Ok ? item.Error : item.Changed ? "已更新" : "无需修改")
                         + "\n" + item.File + (string.IsNullOrEmpty(item.Backup) ? "" : "\n备份：" + item.Backup));
                 int success = results.Count(item => item.Ok);
-                bool open = !desktop && !remove && success > 0 && !Online && _openOnDeploy.Checked;
+                bool open = !remove && success > 0 && !Online && _openOnDeploy.Checked;
                 if (open) OpenBrowser();
                 Feedback(string.Format("{0}成功 {1}/{2}，请重新加载 Agent。{3}", remove ? "移除" : "部署", success,
                     results.Length, open ? _feedback.Text : ""), string.Join("\n\n", lines));
