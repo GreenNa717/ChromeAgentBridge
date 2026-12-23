@@ -2,9 +2,10 @@
  * Agent 配置安全持久化、自动备份与旧版配置清理模块
  *
  * 职责说明：
- * 1. 使用成熟解析器（`jsonc-parser` 与 `smol-toml`）进行最小化差量修改，完整保留用户其他 MCP 服务与注释。
+ * 1. 使用成熟解析器（`jsonc-parser`、`smol-toml`、`yaml`）进行最小化差量修改，完整保留用户其他 MCP 服务、插件和注释。
  * 2. 写入前在同目录备份为 `*.bab-*.bak`，写入后二次解析校验除本服务外其余字段零变化。
  * 3. 在部署（`apply`）或移除（`remove`）时自动识别并安全清理旧版 `chrome-agent-bridge` 托管条目，杜绝新旧重复。
+ * 4. 针对 DeepSeek Harness 的 `cordis.patch.yml`，支持安全保留 `!!js` 自定义标签与其它 Cordis 插件配置。
  */
 
 import { randomUUID } from "node:crypto";
@@ -13,11 +14,48 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { applyEdits, getNodeValue, modify, parseTree } from "jsonc-parser";
 import { parse as parseToml } from "smol-toml";
+import { YAMLMap, YAMLSeq, isMap, isSeq, parseDocument } from "yaml";
 import { LEGACY_META } from "../../../shared/constants.js";
-import { LEGACY_SERVICE, SECTIONS, SERVICE, configSnippet, serverEntry } from "./agent-catalog.js";
+import {
+  DSH_MCP_MANAGER_ID,
+  DSH_MCP_MANAGER_NAME,
+  LEGACY_SERVICE,
+  SECTIONS,
+  SERVICE,
+  configSnippet,
+  serverEntry,
+} from "./agent-catalog.js";
 
 /** 可安全直接展示给用户的配置错误类 */
 class ConfigError extends Error {}
+
+/**
+ * 保留 DeepSeek Harness `cordis.patch.yml` 中 `!!js` 表达式标签的只读标量包装器，
+ * 避免 YAML 解析器报错并确保写回时原样输出，绝不执行其中任何脚本。
+ */
+class PreservedJsExpr {
+  /**
+   * 构造包装对象
+   * @param {string} source 原始表达式文本
+   */
+  constructor(source) {
+    this.source = String(source);
+  }
+}
+
+/** `yaml` 库自定义标签定义：支持 `!!js` 无损往返 */
+const DSH_JS_YAML_TAG = {
+  identify: (value) => value instanceof PreservedJsExpr,
+  tag: "tag:yaml.org,2002:js",
+  resolve: (str) => new PreservedJsExpr(str),
+  stringify: (item) => item.value.source,
+};
+
+/** DeepSeek Harness 空文件默认头注释模板 */
+const DSH_PATCH_HEADER =
+  "# Your patch layer for this dsh profile, applied after every bundle layer:\n" +
+  "# a top-level YAML array of loader patch entries (id-targeted config\n" +
+  "# overrides, disables, and insert lists; `!!js` expressions allowed).\n";
 
 /**
  * 检查 JSONC 对象中某键是否唯一（防止重复键造成歧义写入）
@@ -29,6 +67,40 @@ function uniqueChild(node, name) {
   const entries = (node.children || []).filter((item) => item.children?.[0]?.value === name);
   if (entries.length > 1) throw new ConfigError(`配置存在重复键：${name}`);
   return entries[0]?.children?.[1];
+}
+
+/**
+ * 将 DeepSeek Harness `cordis.patch.yml` 解析为带 AST 的 YAML Document
+ * @param {string} text YAML 文本
+ * @returns {import("yaml").Document}
+ */
+function parseDshYamlDocument(text) {
+  const source = text.trim() ? text : "[]\n";
+  const doc = parseDocument(source, { customTags: [DSH_JS_YAML_TAG], prettyErrors: false });
+  if (doc.errors.length > 0) {
+    throw new ConfigError("DeepSeek Harness YAML 格式错误，请先修复原配置");
+  }
+  if (doc.contents !== null && !isSeq(doc.contents)) {
+    throw new ConfigError("cordis.patch.yml 顶层必须是 YAML 数组");
+  }
+  return doc;
+}
+
+/**
+ * 在 DeepSeek Harness YAML 顶层数组中查找所有 `id: mcp-manager` 条目索引
+ * @param {import("yaml").Document} doc YAML 文档对象
+ * @returns {number[]} 匹配索引数组
+ */
+function findDshManagerIndexes(doc) {
+  if (!isSeq(doc.contents)) return [];
+  const indexes = [];
+  for (let i = 0; i < doc.contents.items.length; i += 1) {
+    const item = doc.contents.items[i];
+    if (isMap(item) && item.get("id") === DSH_MCP_MANAGER_ID) {
+      indexes.push(i);
+    }
+  }
+  return indexes;
 }
 
 /**
@@ -181,6 +253,160 @@ function editToml(text, previous, desired, launch, eol) {
 }
 
 /**
+ * 将 DeepSeek Harness 文档规整为普通 JS 对象数组（剥离本服务后用于前后零偏差校验）
+ * @param {import("yaml").Document} doc YAML 文档
+ * @param {boolean} stripLegacy 是否同时剥离旧版服务项
+ * @returns {Array<any>}
+ */
+function normalizeDshSnapshot(doc, stripLegacy) {
+  const raw = doc.toJS() || [];
+  if (!Array.isArray(raw)) return [];
+  const result = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || item.id !== DSH_MCP_MANAGER_ID) {
+      result.push(item);
+      continue;
+    }
+    const clone = { ...item };
+    if (clone.config && typeof clone.config === "object") {
+      clone.config = { ...clone.config };
+      if (clone.config.servers && typeof clone.config.servers === "object") {
+        const nextServers = { ...clone.config.servers };
+        delete nextServers[SERVICE];
+        if (stripLegacy) delete nextServers[LEGACY_SERVICE];
+        if (Object.keys(nextServers).length === 0) {
+          delete clone.config.servers;
+        } else {
+          clone.config.servers = nextServers;
+        }
+      }
+      if (Object.keys(clone.config).length === 0) delete clone.config;
+    }
+    if (clone.config !== undefined || Object.keys(clone).some((k) => k !== "id" && k !== "name")) {
+      result.push(clone);
+    }
+  }
+  return result;
+}
+
+/**
+ * 处理 DeepSeek Harness（`cordis.patch.yml`）的 list / apply / remove 操作
+ * 保留所有注释、`!!js` 表达式以及用户的其他插件与 MCP 服务。
+ * @param {{ id: string, name: string, file: string, format: string, detected: boolean }} agent Agent 描述
+ * @param {{ node: string, entry: string }} launch 启动路径
+ * @param {"list" | "apply" | "remove"} action 操作类型
+ * @param {string} browser 目标浏览器
+ * @returns {{ browser: string | null, changed: boolean, backup?: string | null, legacyCleaned: boolean, hasLegacy: boolean }}
+ */
+function updateDshConfig(agent, launch, action, browser) {
+  const { file } = agent;
+  const { original, text, bom } = readConfig(file);
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const doc = parseDshYamlDocument(text);
+  const managerIndexes = findDshManagerIndexes(doc);
+  if (managerIndexes.length > 1) {
+    throw new ConfigError("cordis.patch.yml 存在多个 id: mcp-manager 条目，请先手动合并");
+  }
+
+  const managerIdx = managerIndexes.length === 1 ? managerIndexes[0] : -1;
+  const managerNode = managerIdx >= 0 ? doc.contents.items[managerIdx] : null;
+  const managerObj = managerNode ? managerNode.toJS(doc) : null;
+  const serversObj = managerObj?.config?.servers;
+  if (serversObj !== undefined && (!serversObj || typeof serversObj !== "object" || Array.isArray(serversObj))) {
+    throw new ConfigError("mcp-manager 的 config.servers 不是有效的服务映射表");
+  }
+
+  const item = serversObj?.[SERVICE];
+  const legacyItem = serversObj?.[LEGACY_SERVICE];
+  const hasLegacy = isLegacyManagedEntry(legacyItem, "dsh");
+  const current = item === undefined ? null : ownedBrowser(item, "dsh", launch);
+
+  const desired = action === "list" ? current : action === "remove" ? null : browser;
+  const shouldCleanLegacy = action !== "list" && hasLegacy;
+
+  if (current === desired && !shouldCleanLegacy) {
+    return { browser: current, changed: false, legacyCleaned: false, hasLegacy };
+  }
+
+  const beforeSnapshot = normalizeDshSnapshot(doc, shouldCleanLegacy);
+
+  if (!isSeq(doc.contents)) {
+    doc.contents = new YAMLSeq();
+  }
+  // 将流式空数组 `[]` 切换为块式列表，保证插入后格式规范可读
+  if (doc.contents.items.length === 0) {
+    doc.contents.flow = false;
+  }
+
+  const value = desired === null ? undefined : serverEntry("dsh", launch, desired);
+  let targetManager = managerNode;
+
+  if (value !== undefined) {
+    if (!targetManager) {
+      targetManager = doc.createNode({
+        id: DSH_MCP_MANAGER_ID,
+        name: DSH_MCP_MANAGER_NAME,
+        config: { servers: {} },
+      });
+      doc.contents.add(targetManager);
+    }
+    let configNode = targetManager.get("config", true);
+    if (!isMap(configNode)) {
+      configNode = new YAMLMap();
+      targetManager.set("config", configNode);
+    }
+    let serversNode = configNode.get("servers", true);
+    if (!isMap(serversNode)) {
+      serversNode = new YAMLMap();
+      configNode.set("servers", serversNode);
+    }
+    if (shouldCleanLegacy) serversNode.delete(LEGACY_SERVICE);
+    serversNode.set(SERVICE, doc.createNode(value));
+  } else if (targetManager) {
+    const configNode = targetManager.get("config", true);
+    const serversNode = isMap(configNode) ? configNode.get("servers", true) : null;
+    if (isMap(serversNode)) {
+      serversNode.delete(SERVICE);
+      if (shouldCleanLegacy) serversNode.delete(LEGACY_SERVICE);
+      if (serversNode.items.length === 0) configNode.delete("servers");
+    }
+    if (isMap(configNode) && configNode.items.length === 0) {
+      targetManager.delete("config");
+    }
+    const remainingKeys = targetManager.items.map((pair) => String(pair.key?.value ?? pair.key));
+    if (remainingKeys.every((k) => k === "id" || k === "name")) {
+      doc.contents.items.splice(managerIdx, 1);
+    }
+  }
+
+  let nextText = doc.toString({ lineWidth: 0 });
+  if (!text.trim() && nextText.trim() !== "[]") {
+    nextText = DSH_PATCH_HEADER + nextText;
+  }
+  if (eol === "\r\n") {
+    nextText = nextText.replace(/\r?\n/g, "\r\n");
+  }
+
+  // 二次解析校验目标项与其它全部插件零偏差
+  const afterDoc = parseDshYamlDocument(nextText);
+  const afterIndexes = findDshManagerIndexes(afterDoc);
+  const afterManagerObj = afterIndexes.length === 1 ? afterDoc.contents.items[afterIndexes[0]].toJS(afterDoc) : null;
+  const verified = afterManagerObj?.config?.servers?.[SERVICE];
+  if (value === undefined ? verified !== undefined : !isDeepStrictEqual({ ...verified }, value)) {
+    throw new ConfigError("DeepSeek Harness 配置写入前校验失败");
+  }
+  if (shouldCleanLegacy && afterManagerObj?.config?.servers?.[LEGACY_SERVICE] !== undefined) {
+    throw new ConfigError("旧版 chrome-agent-bridge 配置未完整清理");
+  }
+  if (!isDeepStrictEqual(beforeSnapshot, normalizeDshSnapshot(afterDoc, shouldCleanLegacy))) {
+    throw new ConfigError("检测到其它 DeepSeek Harness 插件配置发生变化，已取消写入");
+  }
+
+  const backup = saveConfig(file, original, bom + nextText);
+  return { browser: desired, changed: true, backup, legacyCleaned: shouldCleanLegacy, hasLegacy: false };
+}
+
+/**
  * 对单个 Agent 执行 list / apply / remove 操作，并自动清理旧版 `chrome-agent-bridge` 托管条目
  * @param {{ id: string, name: string, file: string, format: string, detected: boolean }} agent Agent 描述
  * @param {{ node: string, entry: string }} launch 启动路径
@@ -189,6 +415,10 @@ function editToml(text, previous, desired, launch, eol) {
  * @returns {{ browser: string | null, changed: boolean, backup?: string | null, legacyCleaned: boolean, hasLegacy: boolean }}
  */
 function updateConfig(agent, launch, action, browser) {
+  if (agent.format === "dsh") {
+    return updateDshConfig(agent, launch, action, browser);
+  }
+
   const { file, format } = agent;
   const { original, text, bom } = readConfig(file);
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
@@ -213,7 +443,7 @@ function updateConfig(agent, launch, action, browser) {
   let next;
 
   if (format === "codex") {
-    let working = shouldCleanLegacy ? stripLegacyCodexBlock(text, eol) : text;
+    const working = shouldCleanLegacy ? stripLegacyCodexBlock(text, eol) : text;
     next = editToml(working, previous, desired, launch, eol);
   } else {
     let working = text.trim() ? text : "{}";

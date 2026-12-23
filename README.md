@@ -20,7 +20,7 @@
 3. **命令行接入（支持无 MCP 环境的 Agent）**：
    ```powershell
    node backend/dist/deploy.js --list
-   node backend/dist/deploy.js --apply codex,cursor --browser=edge
+   node backend/dist/deploy.js --apply codex,cursor,deepseek-harness --browser=edge
    node backend/index.js --tools
    node backend/index.js --browser=edge --call browser_list_tabs
    ```

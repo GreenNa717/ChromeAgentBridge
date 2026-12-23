@@ -24,7 +24,7 @@ namespace BrowserAgentBridgeDesktop
         private readonly Label _connection, _service, _guide, _feedback;
         private readonly Button _install, _remove;
         private readonly CheckBox _openOnDeploy;
-        private readonly string[] _formats = { "json", "codex", "vscode", "opencode", "cli" };
+        private readonly string[] _formats = { "json", "codex", "dsh", "vscode", "opencode", "cli" };
         private ThemePalette _colors;
         private BridgeHealthStatus _latest;
         private bool _busy;
@@ -68,6 +68,7 @@ namespace BrowserAgentBridgeDesktop
             {
                 "通用 MCP · JSON",
                 "Codex · TOML",
+                "DeepSeek Harness · YAML",
                 "VS Code · JSON",
                 "OpenCode · JSON",
                 "PowerShell · 单次调用",

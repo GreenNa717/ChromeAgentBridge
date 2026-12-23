@@ -116,6 +116,57 @@ test("Agent 部署器写入 browser-agent-bridge 并自动清理旧 chrome-agent
     const tomlOut = fs.readFileSync(tomlFile, "utf8");
     assert.ok(tomlOut.includes(`[mcp_servers.${APP_META.serviceName}]`));
     assert.ok(!tomlOut.includes(`[mcp_servers.${LEGACY_META.serviceName}]`));
+
+    // 校验 DeepSeek Harness YAML（保留其它插件、注释与 !!js 表达式，并支持完整部署与移除）
+    const dshFile = path.join(tmpRoot, "cordis.patch.yml");
+    fs.writeFileSync(
+      dshFile,
+      [
+        "# 顶部注释保留",
+        "- id: ui-theme",
+        "  name: '@deepseek-ai/dsh-client-ui-theme'",
+        "  config:",
+        "    preference: system",
+        "- id: mcp-manager",
+        "  name: '@deepseek-ai/dsh-mcp-manager'",
+        "  config:",
+        "    servers:",
+        "      existing-srv:",
+        "        transport: stdio",
+        "        command: node",
+        "        env:",
+        "          TOKEN: !!js process.env.DEMO_TOKEN",
+        `      ${LEGACY_META.serviceName}:`,
+        "        transport: stdio",
+        "        command: node",
+        "        args:",
+        "          - D:/repo/mcp-server/index.js",
+        "",
+      ].join("\n")
+    );
+    const dshAgent = { id: "deepseek-harness", name: "DeepSeek Harness", file: dshFile, format: "dsh", detected: true };
+    const dshApplied = configureAgent(dshAgent, launch, "apply", "edge");
+    assert.equal(dshApplied.ok, true);
+    assert.equal(dshApplied.changed, true);
+    assert.equal(dshApplied.legacyCleaned, true);
+
+    const dshOut = fs.readFileSync(dshFile, "utf8");
+    assert.ok(dshOut.includes("# 顶部注释保留"));
+    assert.ok(dshOut.includes("!!js"));
+    assert.ok(dshOut.includes("existing-srv"));
+    assert.ok(dshOut.includes(APP_META.serviceName));
+    assert.ok(!dshOut.includes(LEGACY_META.serviceName));
+
+    const dshListed = configureAgent(dshAgent, launch, "list");
+    assert.equal(dshListed.ok, true);
+    assert.equal(dshListed.browser, "edge");
+
+    const dshRemoved = configureAgent(dshAgent, launch, "remove");
+    assert.equal(dshRemoved.ok, true);
+    assert.equal(dshRemoved.changed, true);
+    const dshAfterRemove = fs.readFileSync(dshFile, "utf8");
+    assert.ok(dshAfterRemove.includes("existing-srv"));
+    assert.ok(!dshAfterRemove.includes(APP_META.serviceName));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

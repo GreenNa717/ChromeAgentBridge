@@ -50,11 +50,13 @@ async function buildJsBundles() {
       entryPoints: ["backend/src/deploy/cli.js"],
       outfile: path.join(ROOT_DIR, "backend/dist/deploy.js"),
       mainFields: ["module", "main"],
+      conditions: ["import", "module", "default"],
       bundle: true,
       platform: "node",
       format: "esm",
       target: "node22",
       metafile: true,
+      banner: { js: 'import {createRequire as babRequire} from "node:module";const require=babRequire(import.meta.url);' },
     }),
     build({
       absWorkingDir: ROOT_DIR,
